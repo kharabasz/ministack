@@ -1908,7 +1908,7 @@ def _emit_execution_status_event(execution) -> None:
         return
     status = execution["status"]
     failed = status == "FAILED"
-    redrivable = failed  # TIMED_OUT is never set locally; FAILED is the one
+    redrivable = failed or status == "TIMED_OUT"
     detail = {
         "executionArn": execution["executionArn"],
         "stateMachineArn": execution["stateMachineArn"],
@@ -2005,6 +2005,7 @@ def _run_execution(exec_arn):
         "variables": {},
     }
 
+    timer = _start_execution_timeout(execution, definition)
     try:
         while current_name and execution["status"] == "RUNNING":
             state_def = all_states.get(current_name)
@@ -2090,6 +2091,34 @@ def _run_execution(exec_arn):
     except Exception as exc:
         logger.exception("Unexpected error in execution %s", exec_arn)
         _fail_execution(execution, "States.Runtime", str(exc))
+    finally:
+        if timer:
+            timer.cancel()
+
+
+def _start_execution_timeout(execution, definition):
+    """Start the timer for the definition's TimeoutSeconds, which bounds the whole execution."""
+    timeout = definition.get("TimeoutSeconds")
+    if execution.get("sync") or isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+        return None
+    # The timer thread gets the account and region scope, as the run thread does (#639).
+    timer = threading.Timer(timeout, contextvars.copy_context().run, args=(_time_out_execution, execution))
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
+def _time_out_execution(execution):
+    # AWS ends the run TIMED_OUT and writes ExecutionTimedOut with error States.Timeout and no cause; DescribeExecution
+    # shows no error or cause. The running state writes no exit event, as after a stop.
+    if execution["status"] != "RUNNING":
+        return
+    execution["status"] = "TIMED_OUT"
+    execution["stopDate"] = now_iso()
+    _add_event(execution, "ExecutionTimedOut", {
+        "executionTimedOutEventDetails": {"error": "States.Timeout"},
+    })
+    _emit_execution_status_event(execution)
 
 
 def _fail_execution(execution, error, cause):
