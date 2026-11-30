@@ -581,6 +581,33 @@ def test_tagging_get_resources_cross_service_phase2(tagging, kms_client, ecr):
     assert any("tg-cross2-ecr" in a for a in arns)
 
 
+def test_tagging_get_resources_secretsmanager(tagging, sm):
+    """GetResources lists tagged secrets in their own region, with a tag filter, a ResourceTypeFilter or the ARN,
+    and still lists a secret scheduled for deletion (observed on AWS 2026-11-30)."""
+    name = f"tg-sm-{_uid()}"
+    arn = sm.create_secret(Name=name, SecretString="x", Tags=[{"Key": _TAG_KEY, "Value": "sm-basic"}])["ARN"]
+    usw2_sm = _regional_client("secretsmanager", "us-west-2")
+    usw2_arn = usw2_sm.create_secret(Name=name, SecretString="x", Tags=[{"Key": _TAG_KEY, "Value": "sm-basic"}])["ARN"]
+    try:
+        tag_filters = [{"Key": _TAG_KEY, "Values": ["sm-basic"]}]
+        for args in ({"TagFilters": tag_filters}, {"TagFilters": [{"Key": _TAG_KEY}]},
+                     {"ResourceTypeFilters": ["secretsmanager:secret"]}, {"ResourceTypeFilters": ["secretsmanager"]},
+                     {"ResourceARNList": [arn]}):
+            mappings = {r["ResourceARN"]: r["Tags"] for r in tagging.get_resources(**args)["ResourceTagMappingList"]}
+            assert mappings.get(arn) == [{"Key": _TAG_KEY, "Value": "sm-basic"}], args
+            assert usw2_arn not in mappings, args
+        usw2 = _regional_client("resourcegroupstaggingapi", "us-west-2")
+        listed = [r["ResourceARN"] for r in usw2.get_resources(TagFilters=tag_filters)["ResourceTagMappingList"]]
+        assert usw2_arn in listed and arn not in listed
+
+        sm.delete_secret(SecretId=arn, RecoveryWindowInDays=7)
+        listed = [r["ResourceARN"] for r in tagging.get_resources(TagFilters=tag_filters)["ResourceTagMappingList"]]
+        assert arn in listed
+    finally:
+        sm.delete_secret(SecretId=arn, ForceDeleteWithoutRecovery=True)
+        usw2_sm.delete_secret(SecretId=usw2_arn, ForceDeleteWithoutRecovery=True)
+
+
 # ========== GetTagKeys ==========
 
 def test_tagging_get_tag_keys_returns_known_key(tagging, s3):
