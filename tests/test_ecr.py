@@ -90,6 +90,24 @@ def test_ecr_describe_images(ecr):
     assert "imageDigest" in detail
     assert "v1.0.0" in detail.get("imageTags", [])
 
+def test_ecr_describe_images_missing_tag_is_image_not_found(ecr):
+    # AWS capture (kharabasz/ministack#71): any imageIds entry with no image fails the whole call.
+    repo = f"describe-missing-{_uuid_mod.uuid4().hex[:8]}"
+    ecr.create_repository(repositoryName=repo)
+    try:
+        ecr.put_image(repositoryName=repo, imageManifest='{"schemaVersion": 2, "config": {"digest": "sha256:abc123"}}', imageTag="v1")
+        ecr.put_image(repositoryName=repo, imageManifest='{"schemaVersion": 2, "config": {"digest": "sha256:def456"}}', imageTag="keep")
+        ecr.batch_delete_image(repositoryName=repo, imageIds=[{"imageTag": "v1"}])
+        for ids in ([{"imageTag": "v1"}], [{"imageTag": "keep"}, {"imageTag": "v1"}]):
+            with pytest.raises(ClientError) as exc:
+                ecr.describe_images(repositoryName=repo, imageIds=ids)
+            assert exc.value.response["Error"]["Code"] == "ImageNotFoundException"
+            assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+            assert exc.value.response["Error"]["Message"].startswith(
+                f"The image with imageId {{imageDigest:'null', imageTag:'v1'}} does not exist within the repository with name '{repo}'")
+    finally:
+        ecr.delete_repository(repositoryName=repo, force=True)
+
 def test_ecr_batch_get_image(ecr):
     resp = ecr.batch_get_image(
         repositoryName="test-app",
