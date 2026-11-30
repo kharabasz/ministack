@@ -3290,6 +3290,26 @@ def test_elbv2_set_rule_priorities_returns_rules_without_transforms(elbv2, trans
         [_url_rewrite(), _host_rewrite()])
 
 
+def test_elbv2_rule_priority_in_use_is_refused(elbv2, transform_listener):
+    """AWS: captured 2026-11-30 (fork-39 create-rule-10-again, set-priorities-20-to-10).
+    A priority is unique per listener; the refused call changes nothing."""
+    def rule(priority, path):
+        return elbv2.create_rule(
+            ListenerArn=transform_listener, Priority=priority,
+            Conditions=[{"Field": "path-pattern", "Values": [path]}],
+            Actions=[{"Type": "fixed-response", "FixedResponseConfig": {"StatusCode": "200"}}])["Rules"][0]
+
+    rule(10, "/a")
+    with pytest.raises(ClientError) as exc:
+        rule(10, "/b")
+    _refused(exc, "Priority '10' is currently in use", "PriorityInUse")
+    third = rule(20, "/c")
+    with pytest.raises(ClientError) as exc:
+        elbv2.set_rule_priorities(RulePriorities=[{"RuleArn": third["RuleArn"], "Priority": 10}])
+    _refused(exc, "One or more priorities not found", "PriorityInUse")
+    assert sorted(r["Priority"] for r in _non_default_rules(elbv2, transform_listener)) == ["10", "20"]
+
+
 def test_elbv2_rule_transforms_survive_a_state_round_trip(monkeypatch, tmp_path):
     """Rules persist as dicts, so their Transforms come back after a save and restore."""
     from ministack.core import persistence
