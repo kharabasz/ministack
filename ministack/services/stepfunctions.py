@@ -2101,8 +2101,13 @@ def _start_execution_timeout(execution, definition):
     timeout = definition.get("TimeoutSeconds")
     if execution.get("sync") or isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
         return None
+    # AWS counts the timeout from the execution's start, so the time before the first state (the run thread's start delay)
+    # counts too. Counting from here instead moves the timeout later by that delay, onto the next iteration of a loop
+    # whose Waits add up to TimeoutSeconds (Wait 30 twice under TimeoutSeconds 60).
+    started = _parse_ts(execution.get("startDate"))
+    elapsed = (datetime.now(timezone.utc) - started).total_seconds() if started else 0.0
     # The timer thread gets the account and region scope, as the run thread does (#639).
-    timer = threading.Timer(timeout, contextvars.copy_context().run, args=(_time_out_execution, execution))
+    timer = threading.Timer(max(0.0, timeout - elapsed), contextvars.copy_context().run, args=(_time_out_execution, execution))
     timer.daemon = True
     timer.start()
     return timer
