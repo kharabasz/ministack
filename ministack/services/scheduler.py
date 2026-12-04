@@ -205,6 +205,24 @@ def _tag_resource_arn(arn):
 # Schedules
 # ---------------------------------------------------------------------------
 
+_AT_EXPRESSION_RE = re.compile(r"at\((\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})\)", re.ASCII)
+
+
+def _valid_at_expression(expr):
+    """False for an at() expression outside AWS's at(yyyy-mm-ddThh:mm:ss) syntax: AWS refuses
+    a Z suffix and fractional seconds. Other expression types are not checked here."""
+    if not isinstance(expr, str) or not expr.startswith("at("):
+        return True
+    m = _AT_EXPRESSION_RE.fullmatch(expr)
+    if not m:
+        return False
+    try:
+        datetime.fromisoformat(m.group(1))
+    except ValueError:
+        return False
+    return True
+
+
 def _create_schedule(name, body):
     _ensure_default_group()
 
@@ -219,6 +237,9 @@ def _create_schedule(name, body):
     if not body.get("ScheduleExpression"):
         return _error(400, "ValidationException",
                        "1 validation error detected: Value at 'scheduleExpression' failed to satisfy constraint.")
+    if not _valid_at_expression(body["ScheduleExpression"]):
+        return _error(400, "ValidationException",
+                       f"Invalid Schedule Expression {body['ScheduleExpression']}.")
     if not body.get("FlexibleTimeWindow"):
         return _error(400, "ValidationException",
                        "1 validation error detected: Value at 'flexibleTimeWindow' failed to satisfy constraint.")
