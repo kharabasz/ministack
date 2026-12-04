@@ -367,6 +367,11 @@ def test_elbv2_target_group_load_balancer_dropped_when_no_rule_forwards(elbv2):
     elbv2.delete_rule(RuleArn=r2)
     assert _tg_lb_arns(elbv2, tg_shared) == []
 
+    # ModifyListener moves the default action: the old default group loses the load balancer.
+    elbv2.modify_listener(ListenerArn=l_arn, DefaultActions=[{"Type": "forward", "TargetGroupArn": tg_shared}])
+    assert _tg_lb_arns(elbv2, tg_default) == []
+    assert _tg_lb_arns(elbv2, tg_shared) == [lb_arn]
+
     elbv2.create_rule(
         ListenerArn=l_arn, Priority=30,
         Conditions=[{"Field": "path-pattern", "PathPatternConfig": {"Values": ["/c/*"]}}],

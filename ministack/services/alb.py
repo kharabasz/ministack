@@ -1513,7 +1513,8 @@ def _modify_rule(params):
         rule["Conditions"] = conds
     if acts:
         rule["Actions"] = acts
-        _sync_target_group_load_balancers(_listeners[rule["ListenerArn"]]["LoadBalancerArn"])
+        if rule.get("ListenerArn") in _listeners:
+            _sync_target_group_load_balancers(_listeners[rule["ListenerArn"]]["LoadBalancerArn"])
     if transforms:
         rule["Transforms"] = transforms
     elif reset_transforms:
