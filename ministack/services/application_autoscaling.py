@@ -14,10 +14,11 @@ Supports:
 
 Only the ``ecs`` namespace (``ecs:service:DesiredCount`` on
 ``service/<cluster>/<service>``) is accepted for writes. Targets, policies and
-scheduled actions are stored as given: nothing evaluates metrics, no CloudWatch
-alarms are created for target-tracking policies, and the ECS service's desired
-count is never changed. The ECS service named by ResourceId is not required to
-exist in MiniStack.
+scheduled actions are stored as given: nothing evaluates metrics and no CloudWatch
+alarms are created for target-tracking policies. RegisterScalableTarget moves an
+ACTIVE ECS service's desired count into the target's range, as AWS does; nothing
+else changes it. The ECS service named by ResourceId is not required to exist in
+MiniStack.
 """
 
 import copy
@@ -262,8 +263,23 @@ def _register_scalable_target(data):
     # existing one.
     if existing is None and data.get("Tags"):
         _tags[target["ScalableTargetARN"]] = dict(data["Tags"])
+    _clamp_desired_count(target)
     logger.debug("Registered scalable target %s", key)
     return _ok({"ScalableTargetARN": target["ScalableTargetARN"]})
+
+
+def _clamp_desired_count(target):
+    """Move an active ECS service's desiredCount into [MinCapacity, MaxCapacity]. API reference,
+    RegisterScalableTarget: a registration or update places an active resource's current capacity
+    within the bounds, and leaves a resource that is not active alone."""
+    from ministack.services import ecs
+    _, cluster_name, service_name = target["ResourceId"].split("/")
+    current = ecs.active_service_desired_count(cluster_name, service_name)
+    if current is None:
+        return
+    clamped = min(max(current, target["MinCapacity"]), target["MaxCapacity"])
+    if clamped != current:
+        ecs.set_service_desired_count(cluster_name, service_name, clamped)
 
 
 def _describe_scalable_targets(data):
