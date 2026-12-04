@@ -330,6 +330,23 @@ def _action_target_groups(action):
     return arns
 
 
+def _sync_target_group_load_balancers(lb_arn):
+    """List lb_arn on exactly the target groups one of its listeners or rules forwards to.
+
+    TargetGroup.LoadBalancerArns: "the load balancer that routes traffic to this target group". Default actions
+    live in each listener's default rule, so the load balancer's rules cover every forward it has.
+    """
+    forwarded = {tg_arn for rule in _rules.values()
+                 if _listeners.get(rule.get("ListenerArn"), {}).get("LoadBalancerArn") == lb_arn
+                 for action in rule.get("Actions", []) for tg_arn in _action_target_groups(action)}
+    for tg_arn, tg in _tgs.items():
+        arns = tg["LoadBalancerArns"]
+        if tg_arn in forwarded and lb_arn not in arns:
+            arns.append(lb_arn)
+        elif tg_arn not in forwarded and lb_arn in arns:
+            arns.remove(lb_arn)
+
+
 def _forward_target_group(action):
     """The target group a forward action sends this request to: weighted across ForwardConfig."""
     if action.get("TargetGroupArn"):
@@ -1216,10 +1233,6 @@ def _create_listener(params):
     err = _cognito_action_error(actions, _p(params, "Protocol", "HTTP"))
     if err:
         return err
-    for action in actions:
-        for tg_arn in _action_target_groups(action):
-            if tg_arn in _tgs and lb_arn not in _tgs[tg_arn]["LoadBalancerArns"]:
-                _tgs[tg_arn]["LoadBalancerArns"].append(lb_arn)
     listener = {
         "ListenerArn": l_arn,
         "LoadBalancerArn": lb_arn,
@@ -1243,6 +1256,7 @@ def _create_listener(params):
         "Priority": "default", "Conditions": [],
         "Actions": actions, "IsDefault": True,
     }
+    _sync_target_group_load_balancers(lb_arn)
     return _xml(200, "CreateListener", f"<Listeners>{_listener_xml(listener)}</Listeners>")
 
 
@@ -1296,11 +1310,6 @@ def _modify_listener(params):
     listener.update(_listener_members(params))
     if actions:
         listener["DefaultActions"] = actions
-        for action in actions:
-            for tg_arn in _action_target_groups(action):
-                lb_arn = listener["LoadBalancerArn"]
-                if tg_arn in _tgs and lb_arn not in _tgs[tg_arn]["LoadBalancerArns"]:
-                    _tgs[tg_arn]["LoadBalancerArns"].append(lb_arn)
         # CreateListener snapshots the default actions into an auto-created
         # default rule, and the data plane reads the rule, not the listener.
         # Updating only the listener leaves the old actions serving traffic —
@@ -1308,6 +1317,7 @@ def _modify_listener(params):
         for rule in _rules.values():
             if rule.get("ListenerArn") == arn and rule.get("IsDefault"):
                 rule["Actions"] = actions
+        _sync_target_group_load_balancers(listener["LoadBalancerArn"])
     return _xml(200, "ModifyListener", f"<Listeners>{_listener_xml(listener)}</Listeners>")
 
 
@@ -1315,11 +1325,12 @@ def _delete_listener(params):
     arn = _p(params, "ListenerArn")
     if arn not in _listeners:
         return _error("ListenerNotFound", f"Listener '{arn}' not found", 400)
-    _listeners.pop(arn, None)
+    listener = _listeners.pop(arn, None)
     _listener_attrs.pop(arn, None)
     _tags.pop(arn, None)
     for rarn in [k for k, v in list(_rules.items()) if v.get("ListenerArn") == arn]:
         _rules.pop(rarn, None)
+    _sync_target_group_load_balancers(listener["LoadBalancerArn"])
     return _empty("DeleteListener")
 
 
@@ -1455,6 +1466,7 @@ def _create_rule(params):
     }
     _rules[rule_arn] = rule
     _tags[rule_arn] = _parse_tags(params)
+    _sync_target_group_load_balancers(lb_arn)
     return _xml(200, "CreateRule", f"<Rules>{_rule_xml(rule)}</Rules>")
 
 
@@ -1501,6 +1513,7 @@ def _modify_rule(params):
         rule["Conditions"] = conds
     if acts:
         rule["Actions"] = acts
+        _sync_target_group_load_balancers(_listeners[rule["ListenerArn"]]["LoadBalancerArn"])
     if transforms:
         rule["Transforms"] = transforms
     elif reset_transforms:
@@ -1512,8 +1525,10 @@ def _delete_rule(params):
     arn = _p(params, "RuleArn")
     if _rules.get(arn, {}).get("IsDefault"):
         return _error("OperationNotPermitted", "Cannot delete a default rule.")
-    _rules.pop(arn, None)
+    rule = _rules.pop(arn, None)
     _tags.pop(arn, None)
+    if rule and rule.get("ListenerArn") in _listeners:
+        _sync_target_group_load_balancers(_listeners[rule["ListenerArn"]]["LoadBalancerArn"])
     return _empty("DeleteRule")
 
 
