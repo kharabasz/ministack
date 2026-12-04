@@ -3227,7 +3227,9 @@ def _iam_broker_host():
 
 
 # rds_iam members authenticate through MiniStack's IAM broker; on AWS "IAM
-# authentication takes precedence over password authentication" for them.
+# authentication takes precedence over password authentication" for them,
+# and only over TLS (real AWS, Aurora PostgreSQL 17.9: pg_hba.conf has
+# `hostssl all +rds_iam all pam` then `host all +rds_iam all reject`).
 _PG_IAM_AUTH_SCRIPT = """set -eu
 i=0
 until pg_isready -q -h 127.0.0.1 -p 5432; do
@@ -3242,8 +3244,9 @@ BEGIN
 END
 $do$;
 SQL
-{ printf 'host all +rds_iam all ldap ldapserver=%s ldapport=%s ldapprefix="cap=%s,uid=" # ministack-rds-iam\\n' \\
+{ printf 'hostssl all +rds_iam all ldap ldapserver=%s ldapport=%s ldapprefix="cap=%s,uid=" # ministack-rds-iam\\n' \\
     "$MINISTACK_IAM_HOST" "$MINISTACK_IAM_PORT" "$MINISTACK_IAM_CAPABILITY"
+  printf 'host all +rds_iam all reject # ministack-rds-iam\\n'
   grep -v ' # ministack-rds-iam$' "$PGDATA/pg_hba.conf" || true; } > /tmp/ministack-pg_hba.conf
 cat /tmp/ministack-pg_hba.conf > "$PGDATA/pg_hba.conf"
 rm -f /tmp/ministack-pg_hba.conf
