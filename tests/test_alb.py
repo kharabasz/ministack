@@ -4026,3 +4026,175 @@ def test_elbv2_dataplane_forward_through_network_load_balancer_address(elbv2, ec
     finally:
         _alb_http_target_teardown(elbv2, lb_arn, tg_arn, l_arn)
         _alb_http_target_teardown(elbv2, nlb_arn, nlb_tg_arn, nlb_l_arn)
+
+
+def _start_ws_target(tls=False, greeting=None):
+    """A WebSocket target on 127.0.0.1: echoes text as "echo:<text>", optionally sends `greeting` right after
+    its 101, and records each session's request path, headers and close code. Returns (port, sessions, stop)."""
+    import asyncio
+    import threading
+
+    from websockets.asyncio.server import serve
+
+    sessions = []
+
+    async def handler(ws):
+        session = {"path": ws.request.path, "headers": {k.lower(): v for k, v in ws.request.headers.raw_items()}}
+        sessions.append(session)
+        if greeting is not None:
+            await ws.send(greeting)
+        try:
+            async for message in ws:
+                await ws.send("echo:" + message)
+        except Exception:
+            pass
+        session["close_code"] = ws.close_code
+
+    context = None
+    if tls:
+        import ssl
+
+        from ministack.core import tls as _tls
+
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(*_tls.resolve_tls_material())
+    ready, stop = [], threading.Event()
+
+    async def main():
+        async with serve(handler, "127.0.0.1", 0, ssl=context) as server:
+            ready.append(server.sockets[0].getsockname()[1])
+            while not stop.is_set():
+                await asyncio.sleep(0.05)
+
+    threading.Thread(target=lambda: asyncio.run(main()), daemon=True).start()
+    deadline = time.time() + 10
+    while not ready and time.time() < deadline:
+        time.sleep(0.01)
+    return ready[0], sessions, stop.set
+
+
+def _ws_url(path):
+    return _endpoint.replace("http://", "ws://").replace("https://", "wss://") + path
+
+
+def _ws_refused(url, **kwargs):
+    """(status, body) of a refused handshake, or None if the upgrade succeeded."""
+    import asyncio
+
+    import websockets
+
+    async def attempt():
+        try:
+            async with websockets.connect(url, open_timeout=10, **kwargs):
+                return None
+        except websockets.exceptions.InvalidStatus as e:
+            return e.response.status_code, bytes(e.response.body or b"")
+
+    return asyncio.run(attempt())
+
+
+def test_elbv2_dataplane_websocket_upgrade_reaches_an_http_target(elbv2):
+    """An ALB forwards a WebSocket upgrade to its target and relays messages both ways, for /_alb/<name>/ and
+    host-based addressing; the target gets the forwarded path and X-Forwarded-* fields, and a close from the
+    client closes the target's session (Listeners for your Application Load Balancers: WebSockets)."""
+    import asyncio
+
+    import websockets
+
+    port, sessions, stop = _start_ws_target()
+    lb_name = "dp-alb-ws"
+    lb_arn, tg_arn, l_arn = _alb_http_target_setup(elbv2, lb_name, "127.0.0.1", port)
+    gateway = urlparse(_endpoint)
+
+    async def chat(url, **kwargs):
+        async with websockets.connect(url, open_timeout=10, **kwargs) as ws:
+            await ws.send("hello")
+            answer = await asyncio.wait_for(ws.recv(), 10)
+            await ws.send("again")
+            return answer, await asyncio.wait_for(ws.recv(), 10)
+
+    try:
+        assert asyncio.run(chat(_ws_url(f"/_alb/{lb_name}/chat?room=1"))) == ("echo:hello", "echo:again")
+        assert sessions[0]["path"] == "/chat?room=1"
+        assert sessions[0]["headers"]["x-forwarded-proto"] == "http"
+        assert sessions[0]["headers"]["x-forwarded-for"]
+        host_url = f"ws://{lb_name}.alb.localhost:{gateway.port or 80}/by-host"
+        assert asyncio.run(chat(host_url, host=gateway.hostname, port=gateway.port or 80)) == ("echo:hello", "echo:again")
+        assert sessions[1]["path"] == "/by-host"
+        deadline = time.time() + 5
+        while time.time() < deadline and not all("close_code" in s for s in sessions):
+            time.sleep(0.05)
+        assert [s.get("close_code") for s in sessions] == [1000, 1000]
+    finally:
+        _alb_http_target_teardown(elbv2, lb_arn, tg_arn, l_arn)
+        stop()
+
+
+def test_elbv2_dataplane_websocket_upgrade_reaches_an_https_target_it_cannot_validate(elbv2):
+    """An HTTPS target group gets the upgrade over TLS with a self-signed certificate, as HTTP requests do, and a
+    message the target sends with its 101 reaches the client first."""
+    import asyncio
+
+    import websockets
+
+    port, sessions, stop = _start_ws_target(tls=True, greeting='{"websocket": true}')
+    lb_name = "dp-alb-wss"
+    lb_arn, tg_arn, l_arn = _alb_http_target_setup(elbv2, lb_name, "127.0.0.1", port, protocol="HTTPS")
+
+    async def chat():
+        async with websockets.connect(_ws_url(f"/_alb/{lb_name}/ws"), open_timeout=10) as ws:
+            first = await asyncio.wait_for(ws.recv(), 10)
+            await ws.send("ping")
+            return first, await asyncio.wait_for(ws.recv(), 10)
+
+    try:
+        assert asyncio.run(chat()) == ('{"websocket": true}', "echo:ping")
+        assert sessions[0]["path"] == "/ws"
+    finally:
+        _alb_http_target_teardown(elbv2, lb_arn, tg_arn, l_arn)
+        stop()
+
+
+def test_elbv2_dataplane_websocket_upgrade_gets_the_http_answer_when_nothing_upgrades(elbv2):
+    """An upgrade the listener answers itself (an unmatched path reaches the default fixed-response) or a target
+    that answers without upgrading reaches the client as that HTTP response."""
+    port, sessions, stop = _start_ws_target()
+    server = _start_echo_server()
+    lb_name = "dp-alb-ws-miss"
+    lb_arn = elbv2.create_load_balancer(Name=lb_name)["LoadBalancers"][0]["LoadBalancerArn"]
+    ws_tg = elbv2.create_target_group(Name=f"{lb_name}-ws", Protocol="HTTP", Port=port, VpcId="vpc-00000001",
+                                      TargetType="ip")["TargetGroups"][0]["TargetGroupArn"]
+    http_tg = elbv2.create_target_group(Name=f"{lb_name}-http", Protocol="HTTP", Port=server.server_address[1],
+                                        VpcId="vpc-00000001", TargetType="ip")["TargetGroups"][0]["TargetGroupArn"]
+    elbv2.register_targets(TargetGroupArn=ws_tg, Targets=[{"Id": "127.0.0.1", "Port": port}])
+    elbv2.register_targets(TargetGroupArn=http_tg, Targets=[{"Id": "127.0.0.1", "Port": server.server_address[1]}])
+    l_arn = elbv2.create_listener(LoadBalancerArn=lb_arn, Protocol="HTTP", Port=80, DefaultActions=[{
+        "Type": "fixed-response",
+        "FixedResponseConfig": {"StatusCode": "404", "ContentType": "text/plain", "MessageBody": "no route"}}],
+    )["Listeners"][0]["ListenerArn"]
+    rules = [elbv2.create_rule(ListenerArn=l_arn, Priority=priority, Conditions=[
+        {"Field": "path-pattern", "PathPatternConfig": {"Values": [pattern]}}],
+        Actions=[{"Type": "forward", "TargetGroupArn": tg}])["Rules"][0]["RuleArn"]
+        for priority, pattern, tg in ((10, "/ws/*", ws_tg), (20, "/plain/*", http_tg))]
+    try:
+        assert _ws_refused(_ws_url(f"/_alb/{lb_name}/ws/room")) is None
+        assert _ws_refused(_ws_url(f"/_alb/{lb_name}/elsewhere")) == (404, b"no route")
+        status, body = _ws_refused(_ws_url(f"/_alb/{lb_name}/plain/x"))
+        assert status == 200
+        assert json.loads(body)["path"] == "/plain/x"
+        assert [s["path"] for s in sessions] == ["/ws/room"]
+    finally:
+        for rule_arn in rules:
+            elbv2.delete_rule(RuleArn=rule_arn)
+        elbv2.delete_listener(ListenerArn=l_arn)
+        elbv2.delete_target_group(TargetGroupArn=ws_tg)
+        elbv2.delete_target_group(TargetGroupArn=http_tg)
+        elbv2.delete_load_balancer(LoadBalancerArn=lb_arn)
+        _stop_server(server)
+        stop()
+
+
+def test_websocket_upgrade_outside_any_load_balancer_is_still_refused():
+    """An upgrade no WebSocket service claims (no API, AppSync, IoT or load balancer) is refused as before."""
+    assert _ws_refused(_ws_url("/no-such-websocket/path")) == (403, b"")
+    assert _ws_refused(_ws_url("/_alb/no-such-load-balancer/path")) == (403, b"")
