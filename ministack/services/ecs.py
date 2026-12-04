@@ -1668,6 +1668,19 @@ def _update_service(data):
     return json_response({"service": _sanitize(svc)})
 
 
+def active_service_desired_count(cluster_name, service_name):
+    """desiredCount of an ACTIVE service, or None. Called by application_autoscaling."""
+    svc = _services.get(f"{cluster_name}/{service_name}")
+    if not svc or svc.get("status") != "ACTIVE":
+        return None
+    return svc["desiredCount"]
+
+
+def set_service_desired_count(cluster_name, service_name, count):
+    """Change a service's desiredCount as UpdateService does. Called by application_autoscaling."""
+    _update_service({"cluster": cluster_name, "service": service_name, "desiredCount": count})
+
+
 def _list_services(data):
     cluster_name = _resolve_cluster_name(data.get("cluster", "default"))
     if cluster_name is None:

@@ -100,6 +100,56 @@ def test_register_again_updates_existing_target(appautoscaling):
     assert target["SuspendedState"]["DynamicScalingInSuspended"] is False
 
 
+@pytest.mark.data_plane
+def test_register_moves_an_active_service_count_into_the_range(appautoscaling, ecs):
+    """API reference, RegisterScalableTarget: registering or updating a target places an active
+    resource's current capacity within [MinCapacity, MaxCapacity]; a count already inside is kept."""
+    cluster = f"clamp-{uuid.uuid4().hex[:8]}"
+    rid = f"service/{cluster}/svc"
+    ecs.create_cluster(clusterName=cluster)
+    ecs.register_task_definition(family=cluster, containerDefinitions=[
+        {"name": "app", "image": "busybox:latest", "essential": True, "command": ["sleep", "3600"], "memory": 64}])
+    ecs.create_service(cluster=cluster, serviceName="svc", taskDefinition=cluster, desiredCount=1)
+
+    def desired():
+        return ecs.describe_services(cluster=cluster, services=["svc"])["services"][0]["desiredCount"]
+
+    try:
+        for bounds, want in (((1, 2), 1), ((0, 0), 0), ((2, 3), 2), ((1, 1), 1)):
+            _register(appautoscaling, rid, MinCapacity=bounds[0], MaxCapacity=bounds[1])
+            assert desired() == want, bounds
+        # An update that gives only MaxCapacity still clamps against the stored minimum.
+        _register(appautoscaling, rid, MinCapacity=0, MaxCapacity=3)
+        appautoscaling.register_scalable_target(
+            ServiceNamespace="ecs", ResourceId=rid, ScalableDimension=_DIM, MaxCapacity=0)
+        assert desired() == 0
+    finally:
+        appautoscaling.deregister_scalable_target(ServiceNamespace="ecs", ResourceId=rid, ScalableDimension=_DIM)
+        ecs.delete_service(cluster=cluster, service="svc", force=True)
+        ecs.deregister_task_definition(taskDefinition=f"{cluster}:1")
+        ecs.delete_cluster(cluster=cluster)
+
+
+def test_register_leaves_a_deleted_service_alone(appautoscaling, ecs):
+    """A target whose service is no longer ACTIVE registers without touching the service."""
+    cluster = f"clamp-gone-{uuid.uuid4().hex[:8]}"
+    rid = f"service/{cluster}/svc"
+    ecs.create_cluster(clusterName=cluster)
+    ecs.register_task_definition(family=cluster, containerDefinitions=[
+        {"name": "app", "image": "busybox:latest", "essential": True, "memory": 64}])
+    ecs.create_service(cluster=cluster, serviceName="svc", taskDefinition=cluster, desiredCount=0)
+    ecs.delete_service(cluster=cluster, service="svc")
+    try:
+        _register(appautoscaling, rid, MinCapacity=2, MaxCapacity=3)
+        (svc,) = ecs.describe_services(cluster=cluster, services=["svc"])["services"]
+        assert svc["status"] != "ACTIVE"
+        assert svc["desiredCount"] == 0
+    finally:
+        appautoscaling.deregister_scalable_target(ServiceNamespace="ecs", ResourceId=rid, ScalableDimension=_DIM)
+        ecs.deregister_task_definition(taskDefinition=f"{cluster}:1")
+        ecs.delete_cluster(cluster=cluster)
+
+
 def test_rejected_update_leaves_target_unchanged(appautoscaling):
     rid = _resource()
     _register(appautoscaling, rid)
