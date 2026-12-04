@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **ELBv2 — WebSocket upgrades through an Application Load Balancer** — an upgrade got an empty 403 and never reached the listener's rules. It is now forwarded to the target like any other request, over TLS for an HTTPS target group, and frames go both ways. Contributed by @kharabasz.
+
 ## [1.6.4] — 2026-12-22
 
 ### Fixed
