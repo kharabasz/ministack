@@ -21,6 +21,7 @@ Supports:
 import asyncio
 import base64
 import contextlib
+import contextvars
 import copy
 import fnmatch
 import json
@@ -2657,6 +2658,10 @@ async def _proxy_http_target(target, tg, method, path, headers, body, query_para
     hop_by_hop = {"content-length", "connection", "transfer-encoding"}
     fwd = {k.lower(): v for k, v in (headers or {}).items() if k.lower() not in hop_by_hop}
 
+    if _websocket_upgrade.get():
+        return await _open_websocket_target(
+            host, port, str(tg.get("Protocol") or "").upper() == "HTTPS", target_path, fwd)
+
     data = body if isinstance(body, (bytes, bytearray)) else (body.encode() if body else None)
 
     # Relay the body as it arrives and keep the target's framing, as AWS does.
@@ -2754,6 +2759,213 @@ async def _proxy_http_target(target, tg, method, path, headers, body, query_para
 
 
 # ---------------------------------------------------------------------------
+# Data-plane: WebSocket upgrades
+# ---------------------------------------------------------------------------
+# "Application Load Balancers provide native support for WebSockets" (Listeners for your Application Load
+# Balancers): an upgrade goes through the listener's rules like any request, and once the target accepts it the
+# connection to the client and the one to the target carry one WebSocket session. Hypercorn terminates the
+# client's handshake and framing; wsproto speaks the target's.
+
+_websocket_upgrade = contextvars.ContextVar("alb_websocket_upgrade", default=False)
+
+# Request fields wsproto writes itself for the target's handshake, and response fields hypercorn writes for the
+# client's. Extensions are not offered to the target: each leg frames its own messages.
+_WS_REQUEST_FIELDS = {"host", "upgrade", "sec-websocket-key", "sec-websocket-version", "sec-websocket-protocol",
+                      "sec-websocket-extensions"}
+_WS_RESPONSE_FIELDS = {"connection", "upgrade", "sec-websocket-accept", "sec-websocket-protocol",
+                       "sec-websocket-extensions", "content-length", "transfer-encoding", "date"}
+
+
+def _decoded_fields(fields, skip=()):
+    out = {}
+    for name, value in fields:
+        name = name.decode("latin-1").lower()
+        if name not in skip:
+            out.setdefault(name, []).append(value.decode("latin-1"))
+    return {name: values[0] if len(values) == 1 else values for name, values in out.items()}
+
+
+class WebSocketTarget:
+    """A target that accepted the upgrade: its open connection and the client side of its WebSocket session."""
+
+    def __init__(self, reader, writer, ws, subprotocol):
+        self.reader, self.writer, self.ws, self.subprotocol = reader, writer, ws, subprotocol
+
+    def close(self):
+        with contextlib.suppress(Exception):
+            self.writer.close()
+
+    async def _write(self, event):
+        self.writer.write(self.ws.send(event))
+        await self.writer.drain()
+
+    async def _client_to_target(self, receive):
+        from wsproto.events import BytesMessage, CloseConnection, TextMessage
+
+        while True:
+            message = await receive()
+            if message["type"] == "websocket.receive":
+                if message.get("text") is not None:
+                    await self._write(TextMessage(data=message["text"]))
+                else:
+                    await self._write(BytesMessage(data=message.get("bytes") or b""))
+            elif message["type"] == "websocket.disconnect":
+                # Hypercorn reports every client close as 1006 unless the app closed first
+                # (hypercorn/protocol/ws_stream.py, StreamClosed), so a clean close and a dropped
+                # connection look alike here; close the target's session normally for both.
+                code = message.get("code", 1000)
+                if code in (1005, 1006, 1015):  # codes a peer never sends in a close frame
+                    code = 1000
+                with contextlib.suppress(Exception):
+                    await self._write(CloseConnection(code=code, reason=message.get("reason") or ""))
+                return
+
+    async def _target_to_client(self, send):
+        from wsproto.events import BytesMessage, CloseConnection, Ping, TextMessage
+
+        text, data = [], []
+        while True:
+            for event in self.ws.events():
+                if isinstance(event, TextMessage):
+                    text.append(event.data)
+                    if event.message_finished:
+                        await send({"type": "websocket.send", "text": "".join(text)})
+                        text = []
+                elif isinstance(event, BytesMessage):
+                    data.append(bytes(event.data))
+                    if event.message_finished:
+                        await send({"type": "websocket.send", "bytes": b"".join(data)})
+                        data = []
+                elif isinstance(event, Ping):
+                    await self._write(event.response())
+                elif isinstance(event, CloseConnection):
+                    with contextlib.suppress(Exception):
+                        await self._write(event.response())
+                    code = event.code if event.code not in (1005, 1006, 1015) else 1000
+                    await send({"type": "websocket.close", "code": code, "reason": event.reason or ""})
+                    return
+            chunk = await self.reader.read(65536)
+            if not chunk:
+                # The target went away without a close frame.
+                await send({"type": "websocket.close", "code": 1001})
+                return
+            self.ws.receive_data(chunk)
+
+    async def relay(self, receive, send, headers):
+        """Accept the client's upgrade with the target's answer, then carry messages both ways until either side closes."""
+        await send({"type": "websocket.accept", "subprotocol": self.subprotocol, "headers": [
+            (name.encode("latin-1"), str(v).encode("latin-1"))
+            for name, value in headers.items() if name.lower() not in _WS_RESPONSE_FIELDS
+            for v in (value if isinstance(value, list) else [value])]})
+        tasks = {asyncio.ensure_future(self._client_to_target(receive)),
+                 asyncio.ensure_future(self._target_to_client(send))}
+        try:
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                if task.exception():
+                    logger.warning("ALB WebSocket relay ended: %s", task.exception())
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self.close()
+
+
+async def _open_websocket_target(host, port, tls, target_path, headers):
+    """Send the upgrade to an instance or ip target. The target's 101 comes back as (101, its headers,
+    WebSocketTarget); any other answer comes back as that HTTP response, for the client to receive as is."""
+    import ssl
+
+    from wsproto import ConnectionType, WSConnection
+    from wsproto.events import AcceptConnection, RejectConnection, RejectData, Request
+
+    context = None
+    if tls:
+        # As for HTTP requests, "the load balancer does not validate these certificates".
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    try:
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port, ssl=context),
+                                                TARGET_CONNECT_TIMEOUT)
+    except Exception as e:
+        return (502, {"Content-Type": "application/json"},
+                json.dumps({"message": f"Target {host}:{port} connect error: {e}"}).encode())
+
+    ws = WSConnection(ConnectionType.CLIENT)
+    subprotocols = [p.strip() for p in str(headers.get("sec-websocket-protocol", "")).split(",") if p.strip()]
+    extra = [(name.encode("latin-1"), str(v).encode("latin-1"))
+             for name, value in headers.items() if name not in _WS_REQUEST_FIELDS
+             for v in (value if isinstance(value, list) else [value])]
+    rejected, body = None, bytearray()
+    try:
+        writer.write(ws.send(Request(host=str(headers.get("host") or f"{host}:{port}"), target=target_path,
+                                     subprotocols=subprotocols, extra_headers=extra)))
+        await writer.drain()
+        answered = False
+        while not answered:
+            chunk = await asyncio.wait_for(reader.read(65536), TARGET_IDLE_TIMEOUT)
+            ws.receive_data(chunk or None)
+            for event in ws.events():
+                if isinstance(event, AcceptConnection):
+                    # Frames the target sent with its 101 stay buffered in ws for the relay.
+                    return 101, _decoded_fields(event.extra_headers), WebSocketTarget(reader, writer, ws, event.subprotocol)
+                if isinstance(event, RejectConnection):
+                    rejected = (event.status_code, _decoded_fields(event.headers, {"transfer-encoding", "connection"}))
+                    answered = not event.has_body
+                elif isinstance(event, RejectData):
+                    body += event.data
+                    answered = event.body_finished
+                if answered:
+                    break
+            if not chunk:
+                break
+    except Exception as e:
+        rejected, body = None, bytearray(str(e).encode())
+    with contextlib.suppress(Exception):
+        writer.close()
+    if rejected is None:
+        return (502, {"Content-Type": "application/json"},
+                json.dumps({"message": f"Target {host}:{port} WebSocket handshake failed: {body.decode(errors='replace')}"}).encode())
+    status, out_headers = rejected
+    out_headers.pop("content-length", None)
+    out_headers["date"] = formatdate(usegmt=True)
+    return status, out_headers, bytes(body)
+
+
+async def handle_websocket(lb, path, headers, query_params, port, receive, send, extensions,
+                           raw_query_string=None, raw_path=None):
+    """A WebSocket upgrade to load balancer ``lb``: routed by its listener's rules as a GET, then relayed to the
+    target that accepts it. An answer that is not an upgrade (fixed-response, redirect, a target's refusal, the
+    load balancer's own errors) reaches the client as that HTTP response."""
+    message = await receive()
+    if message.get("type") != "websocket.connect":
+        return
+    token = _websocket_upgrade.set(True)
+    try:
+        status, out_headers, body = await dispatch_request(
+            lb, "GET", path, headers, b"", query_params, port,
+            raw_query_string=raw_query_string, raw_path=raw_path)
+    finally:
+        _websocket_upgrade.reset(token)
+    if isinstance(body, WebSocketTarget):
+        await body.relay(receive, send, out_headers)
+        return
+    if "websocket.http.response" not in (extensions or {}):
+        await send({"type": "websocket.close", "code": 1008})
+        return
+    if isinstance(body, str):
+        body = body.encode("utf-8")
+    elif not isinstance(body, (bytes, bytearray)):
+        body = b""
+    await send({"type": "websocket.http.response.start", "status": int(status), "headers": [
+        (name.encode("latin-1"), str(v).encode("latin-1"))
+        for name, value in out_headers.items() if name.lower() not in ("content-length", "transfer-encoding")
+        for v in (value if isinstance(value, list) else [value])]})
+    await send({"type": "websocket.http.response.body", "body": bytes(body)})
+
+
+# ---------------------------------------------------------------------------
 # Data-plane: main dispatcher
 # ---------------------------------------------------------------------------
 
@@ -2841,7 +3053,7 @@ def _with_alb_server(response, listener_arn=None):
     from ministack.core.responses import StreamingResponse
 
     status, headers, body = response
-    if isinstance(body, StreamingResponse) or any(k.lower() == "server" for k in headers):
+    if isinstance(body, (StreamingResponse, WebSocketTarget)) or any(k.lower() == "server" for k in headers):
         return response
     if listener_arn and any(a.get("Key") == "routing.http.response.server.enabled" and a.get("Value") == "false"
                             for a in _listener_attrs.get(listener_arn, [])):
