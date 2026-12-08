@@ -152,7 +152,19 @@ def register_scalable_target(p):
         existing["RoleARN"] = role
     existing["SuspendedState"].update(p.get("SuspendedState") or {})
     _targets[key] = existing
+    _clamp_desired_count(resource_id, min_c, max_c)
     return _json({"ScalableTargetARN": existing["ScalableTargetARN"]})
+
+
+def _clamp_desired_count(resource_id, min_c, max_c):
+    # AWS moves an active service's current capacity into the registered range (API reference,
+    # RegisterScalableTarget). UpdateService also starts or stops the service's tasks.
+    from ministack.services import ecs
+    _, cluster, service = resource_id.split("/")
+    current = ecs._services[f"{cluster}/{service}"]["desiredCount"]
+    clamped = min(max(current, min_c), max_c)
+    if clamped != current:
+        ecs._update_service({"cluster": cluster, "service": service, "desiredCount": clamped})
 
 
 def _page(items, p):
