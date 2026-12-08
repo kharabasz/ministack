@@ -2113,6 +2113,124 @@ def _start_awslogs_forwarder(container, cdef, task_id):
     thread.start()
 
 
+# FireLens. The router is the container with `firelensConfiguration`; every
+# container whose logDriver is `awsfirelens` sends its stdout and stderr to it
+# over the forward protocol, tagged `<container name>-firelens-<task id>`, and
+# the router gets a generated fluent-bit configuration with one output per such
+# container, built from that container's `logConfiguration.options`.
+_FIRELENS_PORT = 24224
+_FIRELENS_CONFIG_PATH = "fluent-bit/etc/fluent-bit.conf"
+# A logConfiguration option ECS hands to the log driver, not to fluent-bit.
+_FIRELENS_DRIVER_OPTIONS = {"log-driver-buffer-limit": "fluentd-buffer-limit"}
+
+
+def _firelens_router(td):
+    for cdef in td.get("containerDefinitions", []):
+        if (cdef.get("firelensConfiguration") or {}).get("type"):
+            return cdef
+    return None
+
+
+def _uses_firelens(cdef):
+    return (cdef.get("logConfiguration") or {}).get("logDriver") == "awsfirelens"
+
+
+def _firelens_tag(cdef, task_id):
+    return f"{cdef['name']}-firelens-{task_id}"
+
+
+def _firelens_secret_env(td):
+    """The router's environment for `secretOptions`: `<container name>_<option name>`."""
+    env = {}
+    for cdef in td.get("containerDefinitions", []):
+        if not _uses_firelens(cdef):
+            continue
+        secret_options = cdef["logConfiguration"].get("secretOptions") or []
+        for name, value in _resolve_container_secrets({"secrets": secret_options}).items():
+            env[f"{cdef['name']}_{name}"] = value
+    return env
+
+
+def _firelens_config(router, td, task_arn, cluster_arn, task_id):
+    """The fluent-bit configuration ECS generates for a task's log router."""
+    import zlib
+    options = (router.get("firelensConfiguration") or {}).get("options") or {}
+    metadata = str(options.get("enable-ecs-log-metadata", "true")).lower() != "false"
+    users = [c for c in td.get("containerDefinitions", []) if _uses_firelens(c)]
+    lines = ["[SERVICE]", "    Flush 1", "",
+             "[INPUT]", "    Name forward", "    Listen 0.0.0.0", f"    Port {_FIRELENS_PORT}", ""]
+    for cdef in users:
+        # A real task's records name the container by its task-definition name,
+        # with an id of `<task id>-<number>`, not the docker container's.
+        lines += ["[FILTER]", "    Name modify", f"    Match {_firelens_tag(cdef, task_id)}",
+                  f"    Set container_name {cdef['name']}",
+                  f"    Set container_id {task_id}-{zlib.crc32(cdef['name'].encode()) % 10**10:010d}"]
+        if metadata:
+            lines += [f"    Set ecs_cluster {cluster_arn.rsplit('/', 1)[-1]}",
+                      f"    Set ecs_task_arn {task_arn}",
+                      f"    Set ecs_task_definition {td.get('family', '')}:{td.get('revision', 1)}"]
+        lines.append("")
+    if options.get("config-file-type") == "file" and options.get("config-file-value"):
+        lines += [f"@INCLUDE {options['config-file-value']}", ""]
+    for cdef in users:
+        log_config = cdef["logConfiguration"]
+        output = {k: v for k, v in (log_config.get("options") or {}).items()
+                  if k not in _FIRELENS_DRIVER_OPTIONS}
+        if "Name" not in output:
+            continue  # routed by the custom configuration file only
+        lines += ["[OUTPUT]", f"    Name {output.pop('Name')}", f"    Match {cdef['name']}-firelens*"]
+        lines += [f"    {k} {v}" for k, v in output.items()]
+        lines += [f"    {s['name']} ${{{cdef['name']}_{s['name']}}}"
+                  for s in log_config.get("secretOptions") or [] if s.get("name")]
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _firelens_log_config(cdef, task_id, address):
+    """Docker's fluentd log driver, pointed at the task's router."""
+    config = {"fluentd-address": address, "tag": _firelens_tag(cdef, task_id),
+              # The app must not wait for, or fail on, a router that is still starting.
+              "fluentd-async": "true"}
+    for option, driver_option in _FIRELENS_DRIVER_OPTIONS.items():
+        value = (cdef["logConfiguration"].get("options") or {}).get(option)
+        if value:
+            config[driver_option] = str(value)
+    return {"type": "fluentd", "config": config}
+
+
+def _tar_files(files):
+    import io
+    import tarfile
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for path, content in files.items():
+            data = content.encode()
+            info = tarfile.TarInfo(path)
+            info.size = len(data)
+            info.mode = 0o644
+            tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def _containers_run(docker_client, image, run_kwargs, files=None):
+    """`containers.run`, or with `files` ({path: text}), create, copy them in, then start."""
+    if not files:
+        return docker_client.containers.run(image, **run_kwargs)
+    from docker.errors import ImageNotFound
+    try:
+        container = docker_client.containers.create(image, **run_kwargs)
+    except ImageNotFound:
+        docker_client.images.pull(image, platform=run_kwargs.get("platform"))
+        container = docker_client.containers.create(image, **run_kwargs)
+    try:
+        container.put_archive("/", _tar_files(files))
+        container.start()
+    except Exception:
+        _remove_docker_container(docker_client, container)
+        raise
+    return container
+
+
 class _SecretResolutionError(Exception):
     """A container secret's ``valueFrom`` could not be resolved.
 
@@ -2561,11 +2679,12 @@ def _load_held_image(docker_client, image, platform, principal_arn=None):
 
 def _run_docker_container(
         docker_client, cdef, run_kwargs, *, refresh_image=False, allow_cached=True,
-        cache_image=None, fallback_image=None, auth_config=None, execution_role=None):
+        cache_image=None, fallback_image=None, auth_config=None, execution_role=None,
+        files=None):
     def run():
         held = _load_held_image(docker_client, cdef["image"], run_kwargs.get("platform"), execution_role)
         if held:
-            return docker_client.containers.run(held, **run_kwargs)
+            return _containers_run(docker_client, held, run_kwargs, files)
         create_image = cdef["image"]
         if refresh_image:
             try:
@@ -2597,7 +2716,7 @@ def _run_docker_container(
                     break
                 else:
                     raise _ImagePullError(str(exc)) from exc
-        return docker_client.containers.run(create_image, **run_kwargs)
+        return _containers_run(docker_client, create_image, run_kwargs, files)
 
     container = None
     try:
@@ -2698,7 +2817,13 @@ def _start_task_worker(task, td, container_overrides, docker_client):
             _cleanup_task_resources(task, docker_client)
             return
 
-    for i, cdef in enumerate(td.get("containerDefinitions", [])):
+    # The log router starts first: the containers that log through it need its address.
+    router = _firelens_router(td)
+    firelens_address = None
+    order = sorted(enumerate(td.get("containerDefinitions", [])),
+                   key=lambda pair: pair[1] is not router)
+
+    for i, cdef in order:
         with resource_lock("ecs-task", task_arn):
             active = _task_is_active(task_arn, task)
         if not active:
@@ -2714,6 +2839,8 @@ def _start_task_worker(task, td, container_overrides, docker_client):
         }
         env = {e["name"]: e["value"] for e in cdef.get("environment", [])}
         env.update(_resolve_container_secrets(cdef))
+        if cdef is router:
+            env.update(_firelens_secret_env(td))
         env.update(env_override)
 
         _fill_pull_through(cdef, td, docker_client)
@@ -2758,6 +2885,11 @@ def _start_task_worker(task, td, container_overrides, docker_client):
             for key in ("network", "ports", "extra_hosts"):
                 run_kwargs.pop(key, None)
             run_kwargs["network_mode"] = f"container:{holder.id}"
+        if firelens_address and _uses_firelens(cdef):
+            run_kwargs["log_config"] = _firelens_log_config(cdef, task_id, firelens_address)
+        files = None
+        if cdef is router and router["firelensConfiguration"]["type"] == "fluentbit":
+            files = {_FIRELENS_CONFIG_PATH: _firelens_config(router, td, task_arn, cluster_arn, task_id)}
 
         with resource_lock("ecs-task", task_arn):
             active = _task_is_active(task_arn, task)
@@ -2774,6 +2906,7 @@ def _start_task_worker(task, td, container_overrides, docker_client):
             fallback_image=cdef["image"] if digest and "@" not in cdef["image"] else None,
             auth_config=_resolve_repository_credentials(cdef) if deployment else None,
             execution_role=td.get("executionRoleArn"),
+            files=files,
         )
 
         if not _attach_started_container(
@@ -2781,6 +2914,13 @@ def _start_task_worker(task, td, container_overrides, docker_client):
             _cleanup_task_resources(task, docker_client, container)
             return
         _start_awslogs_forwarder(container, effective_cdef, task_id)
+        if cdef is router:
+            # The docker daemon, not the task, connects to the router.
+            ip = ("127.0.0.1" if host_mode
+                  else _container_ip(holder if holder is not None else container, ecs_network))
+            firelens_address = f"{ip}:{_FIRELENS_PORT}" if ip else None
+            if not firelens_address:
+                logger.warning("ECS: no address for the FireLens router of %s; its log routing is off", task_arn)
 
     if not _mark_task_running(task_arn, task):
         _cleanup_task_resources(task, docker_client)
