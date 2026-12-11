@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **Step Functions — `events:putEvents` with an execution role that allows nothing** — under `AUTH=true` the task failed only when the role's policies explicitly denied `events:PutEvents`, so a role with no policy at all still put the event and the execution succeeded. It now fails as on AWS whenever no policy allows the put, with `EventBridge.AmazonEventBridgeException` and the AccessDeniedException cause "... because no identity-based policy allows the events:PutEvents action", and the Catch and Retry of the task apply. Contributed by @kharabasz.
+
 ## [1.6.1] — 2026-12-10
 
 ### Added
