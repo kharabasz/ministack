@@ -7,6 +7,10 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **EventBridge — event bus or Step Functions target whose role is denied** — under `AUTH=true` a rule target whose role was denied `events:PutEvents` on the target bus was dropped, and a Step Functions target whose role explicitly denied `states:StartExecution` started an execution anyway. Both now start nothing and send the event to the target's dead-letter queue with `ERROR_CODE` `NO_PERMISSIONS`, AWS's `ERROR_MESSAGE`, `RULE_ARN` and `TARGET_ARN`, as on AWS (us-east-2). Contributed by @kharabasz.
+
 ## [1.6.1] — 2026-12-10
 
 ### Added

@@ -6565,6 +6565,82 @@ def test_rule_to_queue_whose_policy_does_not_allow_events_goes_to_target_dlq(eb,
 
 
 @pytest.mark.auth_contract
+@pytest.mark.parametrize("kind", ["event-bus", "state-machine"])
+def test_rule_target_whose_role_denies_the_call_goes_to_target_dlq(eb, sqs, iam, sfn, auth_enabled, kind):
+    """Captured on AWS: under AUTH=true a bus or Step Functions target whose role explicitly denies
+    events:PutEvents or states:StartExecution is not invoked, and the event goes to the target's DLQ
+    with NO_PERMISSIONS. AUTH=false delivers."""
+    slug = _uuid_mod.uuid4().hex[:8]
+    bus, rule, role_name, sm_role_name = f"rd-bus-{slug}", f"rd-rule-{slug}", f"rd-role-{slug}", f"rd-sm-role-{slug}"
+
+    def trust(service):
+        return json.dumps({"Version": "2012-10-17", "Statement": [
+            {"Effect": "Allow", "Principal": {"Service": service}, "Action": "sts:AssumeRole"}]})
+
+    role = iam.create_role(RoleName=role_name, AssumeRolePolicyDocument=trust("events.amazonaws.com"))["Role"]["Arn"]
+    sm_role = iam.create_role(RoleName=sm_role_name, AssumeRolePolicyDocument=trust("states.amazonaws.com"))["Role"]["Arn"]
+    eb.create_event_bus(Name=bus)
+    sm_arn = None
+    if kind == "event-bus":
+        arn, action = eb.create_event_bus(Name=f"rd-dst-{slug}")["EventBusArn"], "events:PutEvents"
+    else:
+        sm_arn = arn = sfn.create_state_machine(
+            name=f"rd-sm-{slug}", roleArn=sm_role, type="STANDARD",
+            definition=json.dumps({"StartAt": "Done", "States": {"Done": {"Type": "Pass", "End": True}}}),
+        )["stateMachineArn"]
+        action = "states:StartExecution"
+    dlq = sqs.create_queue(QueueName=f"rd-dlq-{slug}")["QueueUrl"]
+    dlq_arn = sqs.get_queue_attributes(QueueUrl=dlq, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+    for name, effect, resource in (("allow", "Allow", arn), ("deny", "Deny", "*")):
+        iam.put_role_policy(RoleName=role_name, PolicyName=name, PolicyDocument=json.dumps({
+            "Version": "2012-10-17", "Statement": [{"Effect": effect, "Action": action, "Resource": resource}]}))
+    try:
+        rule_arn = eb.put_rule(Name=rule, EventBusName=bus, EventPattern=json.dumps({"source": ["rd.test"]}))["RuleArn"]
+        sqs.set_queue_attributes(QueueUrl=dlq, Attributes={"Policy": json.dumps(sqs_policy_allow_events(dlq_arn))})
+        eb.put_targets(Rule=rule, EventBusName=bus,
+                       Targets=[{"Id": "t", "Arn": arn, "RoleArn": role, "DeadLetterConfig": {"Arn": dlq_arn}}])
+        resp = eb.put_events(Entries=[{"EventBusName": bus, "Source": "rd.test", "DetailType": "rd",
+                                       "Detail": json.dumps({"marker": slug})}])
+        failed = sqs.receive_message(QueueUrl=dlq, MaxNumberOfMessages=10, WaitTimeSeconds=5 if auth_enabled else 1,
+                                     MessageAttributeNames=["All"]).get("Messages", [])
+        if not auth_enabled:
+            assert failed == []
+            if sm_arn:
+                deadline = time.time() + 5
+                while time.time() < deadline and not sfn.list_executions(stateMachineArn=sm_arn)["executions"]:
+                    time.sleep(0.1)
+                assert len(sfn.list_executions(stateMachineArn=sm_arn)["executions"]) == 1
+            return
+        [msg] = failed
+        assert json.loads(msg["Body"])["id"] == resp["Entries"][0]["EventId"]
+        attrs = {k: v["StringValue"] for k, v in msg["MessageAttributes"].items()}
+        assert attrs["ERROR_CODE"] == "NO_PERMISSIONS"
+        assert (attrs["RULE_ARN"], attrs["TARGET_ARN"]) == (rule_arn, arn)
+        if kind == "event-bus":
+            assert attrs["ERROR_MESSAGE"] == "Lack of permissions to invoke cross account target."
+        else:
+            assert attrs["ERROR_MESSAGE"].startswith(f"User: arn:aws:sts::000000000000:assumed-role/{role_name}/")
+            assert attrs["ERROR_MESSAGE"].split(" ", 2)[2].startswith(
+                f"is not authorized to perform: states:StartExecution on resource: {arn} with an explicit deny in an "
+                "identity-based policy (Service: AWSStepFunctions; Status Code: 400; Error Code: AccessDeniedException; "
+                "Request ID: ")
+            assert sfn.list_executions(stateMachineArn=sm_arn)["executions"] == []
+    finally:
+        eb.remove_targets(Rule=rule, EventBusName=bus, Ids=["t"])
+        eb.delete_rule(Name=rule, EventBusName=bus)
+        eb.delete_event_bus(Name=bus)
+        if sm_arn:
+            sfn.delete_state_machine(stateMachineArn=sm_arn)
+        else:
+            eb.delete_event_bus(Name=f"rd-dst-{slug}")
+        sqs.delete_queue(QueueUrl=dlq)
+        for name in ("allow", "deny"):
+            iam.delete_role_policy(RoleName=role_name, PolicyName=name)
+        for name in (role_name, sm_role_name):
+            iam.delete_role(RoleName=name)
+
+
+@pytest.mark.auth_contract
 def test_rule_does_not_deliver_to_queue_in_another_account_and_region(xt, auth_enabled):
     """Rule and target must share a region; a target in another account and region is accepted but not reached."""
     other = _xa_client("sqs", _XA_PUBLISHER)
