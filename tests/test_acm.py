@@ -80,6 +80,25 @@ def test_acm_dns_certificate_pending_until_route53_has_the_validation_record(acm
             }]})
             r53.delete_hosted_zone(Id=zone_id)
 
+def test_acm_dns_certificate_issued_from_a_validation_record_in_another_accounts_zone(acm_client):
+    import boto3
+
+    dns = boto3.client(
+        "route53", endpoint_url=os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566").rstrip("/"),
+        aws_access_key_id="444455556666", aws_secret_access_key="test", region_name="us-east-1",
+    )
+    arn = acm_client.request_certificate(DomainName="cross-account.example.net", ValidationMethod="DNS")["CertificateArn"]
+    record = acm_client.describe_certificate(CertificateArn=arn)["Certificate"]["DomainValidationOptions"][0]["ResourceRecord"]
+    zone_id = dns.create_hosted_zone(Name="example.net", CallerReference=arn)["HostedZone"]["Id"].split("/")[-1]
+    change = {"Name": record["Name"], "Type": "CNAME", "TTL": 60, "ResourceRecords": [{"Value": record["Value"]}]}
+    try:
+        dns.change_resource_record_sets(HostedZoneId=zone_id, ChangeBatch={"Changes": [{"Action": "CREATE", "ResourceRecordSet": change}]})
+        assert acm_client.describe_certificate(CertificateArn=arn)["Certificate"]["Status"] == "ISSUED"
+    finally:
+        acm_client.delete_certificate(CertificateArn=arn)
+        dns.change_resource_record_sets(HostedZoneId=zone_id, ChangeBatch={"Changes": [{"Action": "DELETE", "ResourceRecordSet": change}]})
+        dns.delete_hosted_zone(Id=zone_id)
+
 def test_acm_list_certificates(acm_client):
     arn = acm_client.request_certificate(DomainName="list.example.com")["CertificateArn"]
     resp = acm_client.list_certificates()
