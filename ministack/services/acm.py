@@ -17,6 +17,7 @@ import logging
 import os
 import time
 
+import ministack.services.route53 as route53_svc
 from ministack.core import x509_utils
 from ministack.core.arn import ArnParseError, parse_arn
 from ministack.core.responses import (
@@ -171,7 +172,18 @@ def _is_local_certificate_arn(arn):
 def _get_local_certificate(arn):
     if not _is_local_certificate_arn(arn):
         return None
-    return _certificates.get(arn)
+    return _check_dns_validation(_certificates.get(arn))
+
+
+def _check_dns_validation(cert):
+    if not cert or cert["Status"] != "PENDING_VALIDATION" or cert.get("ValidationMethod") != "DNS":
+        return cert
+    options = cert.get("DomainValidationOptions", [])
+    if options and all(route53_svc.has_record_set(o["ResourceRecord"]["Name"], "CNAME") for o in options):
+        for option in options:
+            option["ValidationStatus"] = "SUCCESS"
+        cert["Status"] = "ISSUED"
+    return cert
 
 
 def _certificate_not_found(arn):
@@ -237,7 +249,7 @@ def _validation_error(errors):
     return error_response_json("ValidationException", f"{count} detected: {'; '.join(errors)}", 400)
 
 
-def _validation_options(domain, method):
+def _validation_options(domain, method, status="SUCCESS"):
     # A wildcard SAN validates through the same DNS record as its base domain:
     # real ACM strips the leading "*." so "*.example.com" and "example.com"
     # both resolve to a single _acme-challenge.example.com CNAME whose name AND
@@ -250,7 +262,7 @@ def _validation_options(domain, method):
     return {
         "DomainName": domain,
         "ValidationMethod": method,
-        "ValidationStatus": "SUCCESS",
+        "ValidationStatus": status,
         "ResourceRecord": {
             "Name": f"_acme-challenge.{base}.",
             "Type": "CNAME",
@@ -336,19 +348,21 @@ def _request_certificate(data):
     if domain not in sans:
         sans = [domain] + sans
     ca_arn = data.get("CertificateAuthorityArn")
+    pending = data.get("ValidationMethod") == "DNS" and not ca_arn
     arn = _cert_arn()
     now = now_iso()
     _certificates[arn] = {
         "CertificateArn": arn,
         "DomainName": domain,
         "SubjectAlternativeNames": sans,
-        "Status": "ISSUED",
+        "Status": "PENDING_VALIDATION" if pending else "ISSUED",
         "Type": "PRIVATE" if ca_arn else "AMAZON_ISSUED",
         "CreatedAt": now,
         "IssuedAt": now,
         "NotBefore": now,
         "NotAfter": _future_iso(365 * 24 * 3600),
-        "DomainValidationOptions": [] if ca_arn else [_validation_options(d, method) for d in sans],
+        "DomainValidationOptions": [] if ca_arn else [
+            _validation_options(d, method, "PENDING_VALIDATION" if pending else "SUCCESS") for d in sans],
         "ValidationMethod": method,
         "Tags": data.get("Tags", []),
         "Options": {
@@ -394,6 +408,7 @@ def _list_certificates(data):
     for arn, cert in _certificates.items():
         if not _is_local_certificate_arn(arn):
             continue
+        _check_dns_validation(cert)
         if statuses and cert["Status"] not in statuses:
             continue
         summaries.append({
