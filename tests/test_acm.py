@@ -47,6 +47,39 @@ def test_acm_wildcard_san_validation_record_matches_base_domain(acm_client):
     # Terraform's for_each dedup and validation_record_fqdns line up.
     assert dvo["*.wild.example.com"] == dvo["wild.example.com"]
 
+def test_acm_dns_certificate_pending_until_route53_has_the_validation_record(acm_client, r53):
+    domain = "pending-validation.example.com"
+    arn = acm_client.request_certificate(DomainName=domain, ValidationMethod="DNS")["CertificateArn"]
+    zone_id = None
+    try:
+        cert = acm_client.describe_certificate(CertificateArn=arn)["Certificate"]
+        assert cert["Status"] == "PENDING_VALIDATION"
+        assert [o["ValidationStatus"] for o in cert["DomainValidationOptions"]] == ["PENDING_VALIDATION"]
+        pending = acm_client.list_certificates(CertificateStatuses=["PENDING_VALIDATION"])["CertificateSummaryList"]
+        assert arn in [c["CertificateArn"] for c in pending]
+
+        record = cert["DomainValidationOptions"][0]["ResourceRecord"]
+        zone_id = r53.create_hosted_zone(Name="example.com", CallerReference=arn)["HostedZone"]["Id"].split("/")[-1]
+        r53.change_resource_record_sets(HostedZoneId=zone_id, ChangeBatch={"Changes": [{
+            "Action": "CREATE",
+            "ResourceRecordSet": {"Name": record["Name"], "Type": "CNAME", "TTL": 60,
+                                  "ResourceRecords": [{"Value": record["Value"]}]},
+        }]})
+        cert = acm_client.describe_certificate(CertificateArn=arn)["Certificate"]
+        assert cert["Status"] == "ISSUED"
+        assert [o["ValidationStatus"] for o in cert["DomainValidationOptions"]] == ["SUCCESS"]
+        issued = acm_client.list_certificates(CertificateStatuses=["ISSUED"])["CertificateSummaryList"]
+        assert arn in [c["CertificateArn"] for c in issued]
+    finally:
+        acm_client.delete_certificate(CertificateArn=arn)
+        if zone_id:
+            r53.change_resource_record_sets(HostedZoneId=zone_id, ChangeBatch={"Changes": [{
+                "Action": "DELETE",
+                "ResourceRecordSet": {"Name": record["Name"], "Type": "CNAME", "TTL": 60,
+                                      "ResourceRecords": [{"Value": record["Value"]}]},
+            }]})
+            r53.delete_hosted_zone(Id=zone_id)
+
 def test_acm_list_certificates(acm_client):
     arn = acm_client.request_certificate(DomainName="list.example.com")["CertificateArn"]
     resp = acm_client.list_certificates()
