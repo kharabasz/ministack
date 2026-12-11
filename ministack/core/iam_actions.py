@@ -62,6 +62,7 @@ SERVICE_TO_IAM_NAMESPACE: dict[str, str] = {
     "cognito-idp": "cognito-idp",
     "config": "config",
     "cur": "cur",
+    "dms": "dms",
     "dsql": "dsql",
     "dynamodb": "dynamodb",
     "dynamodbstreams": "dynamodb",
@@ -1370,6 +1371,12 @@ def extract_resource_arn(service: str, method: str, path: str,
         if app:
             return f"arn:aws:codedeploy:{region}:{account_id}:application:{app}"
         return "*"
+
+    if service == "dms":
+        group = _safe_json_field(body, "ReplicationSubnetGroupIdentifier")
+        if group:
+            return f"arn:aws:dms:{region}:{account_id}:subgrp:{group}"
+        return _safe_json_field(body, "ResourceArn") or "*"
 
     if service == "ecr":
         name = _safe_json_field(body, "repositoryName")

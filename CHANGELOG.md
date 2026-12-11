@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **DMS — replication subnet groups** — `aws_dms_replication_subnet_group` failed with `UnknownError`, as MiniStack had no `dms` service. `CreateReplicationSubnetGroup`, `DescribeReplicationSubnetGroups` (with the `replication-subnet-group-id` filter), `ModifyReplicationSubnetGroup` and `DeleteReplicationSubnetGroup` now manage the group, its `VpcId` and subnet zones taken from EC2, and `ListTagsForResource`, `AddTagsToResource` and `RemoveTagsFromResource` tag it by `arn:aws:dms:<region>:<account>:subgrp:<id>`. A repeated identifier answers `ResourceAlreadyExistsFault`, a missing group `ResourceNotFoundFault` on Modify and Delete and an empty list on Describe, an unknown subnet `ResourceNotFoundFault` and subnets in two VPCs `InvalidParameterValueException`, as on AWS (us-east-2). Replication instances, endpoints and tasks are not emulated (#2969).
+
 ## [1.6.1] — 2026-12-10
 
 ### Added
