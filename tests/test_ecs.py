@@ -559,6 +559,119 @@ def test_ecs_awsvpc_task_containers_share_localhost(ecs):
     ecs.stop_task(cluster="netns-c", task=single_arn)
 
 
+@requires_ecs_docker
+@pytest.mark.data_plane
+def test_ecs_awsfirelens_container_logs_through_the_task_log_router(ecs, logs, ec2):
+    """The app's stdout and stderr reach the router as records shaped like a Fargate task's."""
+    cluster = f"firelens-{_uuid_mod.uuid4().hex[:8]}"
+    group = f"/ecs/{cluster}/router"
+    marker = f"FIRELENS-{_uuid_mod.uuid4().hex[:8]}"
+    logs.create_log_group(logGroupName=group)
+    ecs.create_cluster(clusterName=cluster)
+    ecs.register_task_definition(
+        family=cluster, networkMode="awsvpc", requiresCompatibilities=["FARGATE"], cpu="256", memory="512",
+        containerDefinitions=[
+            # Listed after the app: the router still has to start first.
+            {"name": "app", "image": "alpine:3", "essential": True,
+             "command": ["sh", "-c", f"while true; do echo {marker}-out; echo {marker}-err >&2; sleep 1; done"],
+             "logConfiguration": {"logDriver": "awsfirelens", "options": {"Name": "stdout", "Format": "json_lines"}}},
+            {"name": "log_router", "image": "public.ecr.aws/aws-observability/aws-for-fluent-bit:stable",
+             "essential": True, "firelensConfiguration": {"type": "fluentbit"},
+             "logConfiguration": {"logDriver": "awslogs", "options": {
+                 "awslogs-group": group, "awslogs-region": "us-east-1", "awslogs-stream-prefix": "router"}}},
+        ],
+    )
+    subnet = ec2.describe_subnets()["Subnets"][0]["SubnetId"]
+    task_arn = ecs.run_task(
+        cluster=cluster, taskDefinition=cluster, launchType="FARGATE",
+        networkConfiguration={"awsvpcConfiguration": {"subnets": [subnet]}},
+    )["tasks"][0]["taskArn"]
+    task_id = task_arn.rsplit("/", 1)[-1]
+
+    def records():
+        found = []
+        for stream in logs.describe_log_streams(logGroupName=group)["logStreams"]:
+            for event in logs.get_log_events(logGroupName=group, logStreamName=stream["logStreamName"])["events"]:
+                try:
+                    record = json.loads(event["message"])
+                except ValueError:
+                    continue
+                if isinstance(record, dict) and str(record.get("log", "")).startswith(marker):
+                    found.append(record)
+        return found
+
+    try:
+        _wait_until(lambda: {r["source"] for r in records()} == {"stdout", "stderr"}, timeout=120)
+        record = next(r for r in records() if r["source"] == "stdout")
+        record.pop("date", None)  # the stdout output's own timestamp
+        assert record == {
+            "source": "stdout", "log": f"{marker}-out", "container_name": "app",
+            "container_id": record["container_id"],
+            "ecs_cluster": cluster, "ecs_task_arn": task_arn, "ecs_task_definition": f"{cluster}:1",
+        }
+        assert record["container_id"].startswith(f"{task_id}-")
+    finally:
+        ecs.stop_task(cluster=cluster, task=task_arn)
+
+
+@requires_ecs_docker
+@pytest.mark.data_plane
+def test_ecs_essential_exit_stops_a_task_whose_log_router_starts_first(ecs, ec2):
+    """The router starts first, and an exit is still reported for the container that exited."""
+    cluster = f"firelens-exit-{_uuid_mod.uuid4().hex[:8]}"
+    ecs.create_cluster(clusterName=cluster)
+    ecs.register_task_definition(
+        family=cluster, networkMode="awsvpc", requiresCompatibilities=["FARGATE"], cpu="256", memory="512",
+        containerDefinitions=[
+            {"name": "app", "image": "alpine:3", "essential": True, "command": ["sh", "-c", "sleep 3; exit 1"],
+             "logConfiguration": {"logDriver": "awsfirelens", "options": {"Name": "stdout"}}},
+            {"name": "agent", "image": "alpine:3", "essential": False, "command": ["sleep", "300"]},
+            {"name": "log_router", "image": "alpine:3", "essential": False, "command": ["sleep", "300"],
+             "firelensConfiguration": {"type": "fluentbit"}},
+        ],
+    )
+    subnet = ec2.describe_subnets()["Subnets"][0]["SubnetId"]
+    task_arn = ecs.run_task(
+        cluster=cluster, taskDefinition=cluster, launchType="FARGATE",
+        networkConfiguration={"awsvpcConfiguration": {"subnets": [subnet]}},
+    )["tasks"][0]["taskArn"]
+
+    def task():
+        return ecs.describe_tasks(cluster=cluster, tasks=[task_arn])["tasks"][0]
+
+    try:
+        _wait_until(lambda: task()["lastStatus"] == "STOPPED", timeout=60)
+        stopped = task()
+        assert stopped["stopCode"] == "EssentialContainerExited"
+        assert {c["name"]: c["exitCode"] for c in stopped["containers"]}["app"] == 1
+    finally:
+        ecs.stop_task(cluster=cluster, task=task_arn)
+
+
+def test_ecs_firelens_config_follows_the_task_definition():
+    td = {"family": "fam", "revision": 3, "containerDefinitions": [
+        {"name": "router", "firelensConfiguration": {"type": "fluentbit", "options": {
+            "enable-ecs-log-metadata": "false", "config-file-type": "file", "config-file-value": "/extra.conf"}}},
+        {"name": "web", "logConfiguration": {"logDriver": "awsfirelens",
+                                             "options": {"Name": "datadog", "Host": "intake", "TLS": "on",
+                                                         "log-driver-buffer-limit": "2097152"},
+                                             "secretOptions": [{"name": "apikey", "valueFrom": "arn"}]}},
+        {"name": "sidecar"},
+    ]}
+    router = td["containerDefinitions"][0]
+    conf = ecs_service._firelens_config(router, td, "arn:aws:ecs:us-east-1:1:task/c/t1", "arn:aws:ecs:us-east-1:1:cluster/c", "t1")
+    assert "    Listen 0.0.0.0\n    Port 24224" in conf
+    assert "    Match web-firelens-t1\n    Set container_name web\n" in conf
+    assert "ecs_cluster" not in conf  # enable-ecs-log-metadata false
+    assert "@INCLUDE /extra.conf" in conf
+    output = conf.split("[OUTPUT]\n", 1)[1]
+    assert output.splitlines() == ["    Name datadog", "    Match web-firelens*", "    Host intake", "    TLS on",
+                                   "    apikey ${web_apikey}"]
+    assert ecs_service._firelens_log_config(td["containerDefinitions"][1], "t1", "10.0.0.5:24224") == {
+        "type": "fluentd", "config": {"fluentd-address": "10.0.0.5:24224", "tag": "web-firelens-t1",
+                                      "fluentd-async": "true", "fluentd-buffer-limit": "2097152"}}
+
+
 @pytest.mark.parametrize("has_services", [False, True])
 def test_ecs_central_restore_reconciles_after_loading_state(monkeypatch, tmp_path, has_services):
     """Boot restores tasks and attributes before scheduling service relaunch."""
