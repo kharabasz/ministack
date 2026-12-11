@@ -292,6 +292,14 @@ def delete_scaling_policy(p):
     return _json({})
 
 
+def list_tags_for_resource(p):
+    arn = p.get("ResourceARN", "")
+    for t in _targets.values():
+        if t["ScalableTargetARN"] == arn:
+            return _json({"Tags": dict(t.get("Tags") or {})})
+    return _err("ResourceNotFoundException", "Scalable Target not found")
+
+
 _DISPATCH = {
     "RegisterScalableTarget": register_scalable_target,
     "DescribeScalableTargets": describe_scalable_targets,
@@ -299,6 +307,7 @@ _DISPATCH = {
     "PutScalingPolicy": put_scaling_policy,
     "DescribeScalingPolicies": describe_scaling_policies,
     "DeleteScalingPolicy": delete_scaling_policy,
+    "ListTagsForResource": list_tags_for_resource,
 }
 
 
