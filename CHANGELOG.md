@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **DMS — replication subnet groups** — Terraform's `aws_dms_replication_subnet_group` failed with `UnknownError`, as MiniStack had no `dms` service. A group can now be created, described, modified, tagged and deleted, with its `VpcId` and subnet zones taken from EC2 (#2969). Replication instances, endpoints and tasks are not emulated yet. Contributed by @kharabasz.
+
 ## [1.6.4] — 2026-12-22
 
 ### Fixed
