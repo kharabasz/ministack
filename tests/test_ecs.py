@@ -2821,6 +2821,41 @@ def test_ecs_bridge_task_still_publishes_host_ports(monkeypatch):
     _image, kwargs = fake_containers.calls[0]
     assert kwargs.get("ports") == {"80/tcp": 8080}
 
+
+@pytest.mark.parametrize("task_role", [True, False])
+def test_ecs_task_gets_the_relative_credentials_uri_when_ministack_has_169_254_170_2(monkeypatch, task_role):
+    """Ministack's container was run with --link-local-ip 169.254.170.2. A task with a role
+    then gets AWS_CONTAINER_CREDENTIALS_RELATIVE_URI, as on Fargate, and a link-local
+    address of its own: Docker routes a container to 169.254.170.2 only through one.
+    A task without a role gets neither (Fargate sets no credentials variable for it)."""
+    from ministack.services import ecs as _ecs
+
+    fake_containers, fake_docker = _fake_docker_recorder()
+    me = SimpleNamespace(attrs={"NetworkSettings": {"Networks": {"ms-net": {
+        "IPAddress": "172.18.0.2", "IPAMConfig": {"LinkLocalIPs": ["169.254.170.2"]}}}}})
+    fake_containers.get = lambda _name: me
+    monkeypatch.setattr(_ecs, "_get_docker", lambda: fake_docker)
+
+    family = f"credentials-address-{task_role}"
+    _ecs._register_task_definition({
+        "family": family,
+        "networkMode": "awsvpc",
+        **({"taskRoleArn": "arn:aws:iam::000000000000:role/credentials-address"} if task_role else {}),
+        "containerDefinitions": [{"name": "app", "image": "busybox"}],
+    })
+    _ecs._run_task({"cluster": "credentials-address-c", "taskDefinition": family})
+
+    _wait_until(lambda: fake_containers.calls)
+    _image, kwargs = fake_containers.calls[0]
+    env = kwargs["environment"]
+    if not task_role:
+        assert "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI" not in env and "networking_config" not in kwargs
+        return
+    assert env["AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"].startswith("/v2/credentials/")
+    assert env["AWS_CONTAINER_CREDENTIALS_FULL_URI"].endswith(env["AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"])
+    (address,) = kwargs["networking_config"]["ms-net"]["IPAMConfig"]["LinkLocalIPs"]
+    assert address.startswith("169.254.") and not address.startswith("169.254.170.")
+
 def test_ecs_service_registers_tasks_in_target_group(monkeypatch):
     """A service with loadBalancers must register its running tasks as targets.
 
@@ -5373,3 +5408,47 @@ def test_express_gateway_service(ecs, elbv2, subnets):
         assert _code(e) == ("InvalidParameterException", f"Resource not found: {arn}")
     assert _rule_for_host(elbv2, urlparse(endpoint).hostname) is None
     assert lb["LoadBalancerArn"] not in [l["LoadBalancerArn"] for l in elbv2.describe_load_balancers()["LoadBalancers"]]
+
+
+@pytest.mark.data_plane
+def test_ecs_task_credentials_are_its_task_roles(ecs, logs, iam):
+    """The credentials a task reads name its task role, and calls made with them are made as a session
+    of that role named after the task (AWS documentation: `RoleArn` is the task role)."""
+    import boto3
+    from conftest import ENDPOINT
+
+    suffix = _uuid_mod.uuid4().hex[:8]
+    cluster, family, group = f"task-role-{suffix}", f"task-role-{suffix}", f"/ecs/task-role-{suffix}"
+    role_arn = iam.create_role(RoleName=f"task-role-{suffix}", AssumeRolePolicyDocument=json.dumps({
+        "Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"Service": "ecs-tasks.amazonaws.com"},
+                                                "Action": "sts:AssumeRole"}]}))["Role"]["Arn"]
+    logs.create_log_group(logGroupName=group)
+    ecs.create_cluster(clusterName=cluster)
+    ecs.register_task_definition(family=family, taskRoleArn=role_arn, containerDefinitions=[{
+        "name": "app", "image": "busybox", "essential": True, "memory": 64,
+        "command": ["sh", "-c", 'wget -q -O- "$AWS_CONTAINER_CREDENTIALS_FULL_URI"'],
+        "logConfiguration": {"logDriver": "awslogs", "options": {
+            "awslogs-group": group, "awslogs-region": "us-east-1", "awslogs-stream-prefix": "ecs"}}}])
+    task_id = ecs.run_task(cluster=cluster, taskDefinition=family)["tasks"][0]["taskArn"].rsplit("/", 1)[-1]
+    found = []
+
+    def credentials_logged():
+        if logs.describe_log_streams(logGroupName=group, logStreamNamePrefix=f"ecs/app/{task_id}")["logStreams"]:
+            for event in logs.get_log_events(logGroupName=group, logStreamName=f"ecs/app/{task_id}")["events"]:
+                if "RoleArn" in event["message"]:
+                    found.append(json.loads(event["message"]))
+        return bool(found)
+
+    try:
+        _wait_until(credentials_logged, timeout=30)
+        doc = found[0]
+        assert doc["RoleArn"] == role_arn
+        caller = boto3.client(
+            "sts", endpoint_url=ENDPOINT, region_name="us-east-1", aws_access_key_id=doc["AccessKeyId"],
+            aws_secret_access_key=doc["SecretAccessKey"], aws_session_token=doc["Token"]).get_caller_identity()
+        assert caller["Arn"] == f"arn:aws:sts::{role_arn.split(':')[4]}:assumed-role/task-role-{suffix}/{task_id}"
+    finally:
+        ecs.deregister_task_definition(taskDefinition=f"{family}:1")
+        ecs.delete_cluster(cluster=cluster)
+        logs.delete_log_group(logGroupName=group)
+        iam.delete_role(RoleName=f"task-role-{suffix}")
