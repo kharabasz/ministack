@@ -762,6 +762,11 @@ def docdb():
 
 
 @pytest.fixture(scope="session")
+def dms():
+    return make_client("dms")
+
+
+@pytest.fixture(scope="session")
 def ecr():
     return make_client("ecr")
 
