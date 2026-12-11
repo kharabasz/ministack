@@ -2529,7 +2529,8 @@ def _attach_started_container(task, container, index, metadata_token, ecs_networ
     with resource_lock("ecs-task", task_arn):
         if not _task_is_active(task_arn, task):
             return False
-        task.setdefault("_docker_ids", []).append(container_id)
+        position = sum(1 for c in task.get("containers", [])[:index] if c.get("runtimeId"))
+        task.setdefault("_docker_ids", []).insert(position, container_id)
         if index < len(task.get("containers", [])):
             task["containers"][index]["runtimeId"] = container_id[:12]
             task["containers"][index]["lastStatus"] = "RUNNING"

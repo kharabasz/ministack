@@ -614,6 +614,40 @@ def test_ecs_awsfirelens_container_logs_through_the_task_log_router(ecs, logs, e
         ecs.stop_task(cluster=cluster, task=task_arn)
 
 
+@requires_ecs_docker
+@pytest.mark.data_plane
+def test_ecs_essential_exit_stops_a_task_whose_log_router_starts_first(ecs, ec2):
+    """The router starts first, and an exit is still reported for the container that exited."""
+    cluster = f"firelens-exit-{_uuid_mod.uuid4().hex[:8]}"
+    ecs.create_cluster(clusterName=cluster)
+    ecs.register_task_definition(
+        family=cluster, networkMode="awsvpc", requiresCompatibilities=["FARGATE"], cpu="256", memory="512",
+        containerDefinitions=[
+            {"name": "app", "image": "alpine:3", "essential": True, "command": ["sh", "-c", "sleep 3; exit 1"],
+             "logConfiguration": {"logDriver": "awsfirelens", "options": {"Name": "stdout"}}},
+            {"name": "agent", "image": "alpine:3", "essential": False, "command": ["sleep", "300"]},
+            {"name": "log_router", "image": "alpine:3", "essential": False, "command": ["sleep", "300"],
+             "firelensConfiguration": {"type": "fluentbit"}},
+        ],
+    )
+    subnet = ec2.describe_subnets()["Subnets"][0]["SubnetId"]
+    task_arn = ecs.run_task(
+        cluster=cluster, taskDefinition=cluster, launchType="FARGATE",
+        networkConfiguration={"awsvpcConfiguration": {"subnets": [subnet]}},
+    )["tasks"][0]["taskArn"]
+
+    def task():
+        return ecs.describe_tasks(cluster=cluster, tasks=[task_arn])["tasks"][0]
+
+    try:
+        _wait_until(lambda: task()["lastStatus"] == "STOPPED", timeout=60)
+        stopped = task()
+        assert stopped["stopCode"] == "EssentialContainerExited"
+        assert {c["name"]: c["exitCode"] for c in stopped["containers"]}["app"] == 1
+    finally:
+        ecs.stop_task(cluster=cluster, task=task_arn)
+
+
 def test_ecs_firelens_config_follows_the_task_definition():
     td = {"family": "fam", "revision": 3, "containerDefinitions": [
         {"name": "router", "firelensConfiguration": {"type": "fluentbit", "options": {
