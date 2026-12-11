@@ -242,7 +242,7 @@ def has_record_set(name: str, record_type: str) -> bool:
     name = _normalise_name(name).lower()
     with _lock:
         return any(rs["Name"].lower() == name and rs["Type"] == record_type
-                   for records in _records.values() for rs in records)
+                   for records in _records.to_dict().values() for rs in records)
 
 
 # ─── XML builders for common structures ───────────────────────────────────────
