@@ -2856,8 +2856,12 @@ def _start_serverless_container(record, account_id, region, wait=True):
 
 
 def _iam_proxy_enabled():
-    """With AUTH=true a serverless cache's endpoint is a proxy that checks iam users' tokens."""
-    return os.environ.get("AUTH", "false").lower() == "true"
+    """With AUTH=true a serverless cache's endpoint is a proxy that checks iam users' tokens, where clients can
+    reach it: MiniStack on the host, or on DOCKER_NETWORK. In a container without DOCKER_NETWORK only the engine's
+    published port is reachable, so the endpoint stays the engine's."""
+    if os.environ.get("AUTH", "false").lower() != "true":
+        return False
+    return bool(DOCKER_NETWORK) or not (os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv"))
 
 
 def _proxy_address():

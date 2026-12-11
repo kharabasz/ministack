@@ -3852,3 +3852,20 @@ def test_elasticache_failed_replication_group_respawn_drops_the_stale_address(mo
         fallback, fallback, fallback)
     assert "failed to respawn node group(s) 0001 of replication group rg-1" in caplog.text
     assert "respawned containers for replication group rg-1" not in caplog.text
+
+
+@pytest.mark.parametrize("auth, network, in_container, enabled", [
+    ("true", "", False, True),
+    ("true", "net", True, True),
+    ("true", "", True, False),
+    ("false", "net", False, False),
+])
+def test_serverless_iam_proxy_only_where_clients_reach_it(monkeypatch, auth, network, in_container, enabled):
+    from ministack.services import elasticache as _ec
+
+    monkeypatch.setenv("AUTH", auth)
+    monkeypatch.setattr(_ec, "DOCKER_NETWORK", network)
+    real_exists = _ec.os.path.exists
+    monkeypatch.setattr(_ec.os.path, "exists",
+                        lambda p: in_container if p in ("/.dockerenv", "/run/.containerenv") else real_exists(p))
+    assert _ec._iam_proxy_enabled() is enabled
