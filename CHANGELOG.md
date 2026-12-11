@@ -13,6 +13,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 - **Step Functions — `events:putEvents` with an execution role that allows nothing** — under `AUTH=true` the task failed only when the role's policies explicitly denied `events:PutEvents`, so a role with no policy at all still put the event and the execution succeeded. It now fails as on AWS whenever no policy allows the put, with `EventBridge.AmazonEventBridgeException` and the AccessDeniedException cause "... because no identity-based policy allows the events:PutEvents action", and the Catch and Retry of the task apply. Contributed by @kharabasz.
 ### Fixed
 - **MWAA — an Airflow container that starts after its environment is gone** — a `DeleteEnvironment` or `/_ministack/reset` that ran while the environment's container was still starting left that container running, with no environment tracking it. The background start now removes its container, volumes and host port when the environment was deleted or reset in the meantime. Contributed by @kharabasz.
+### Fixed
+
+- **EventBridge — event bus or Step Functions target whose role is denied** — under `AUTH=true` a rule target whose role was denied `events:PutEvents` on the target bus was dropped, and a Step Functions target whose role explicitly denied `states:StartExecution` started an execution anyway. Both now start nothing and send the event to the target's dead-letter queue with `ERROR_CODE` `NO_PERMISSIONS`, AWS's `ERROR_MESSAGE`, `RULE_ARN` and `TARGET_ARN`, as on AWS (us-east-2). Contributed by @kharabasz.
 
 ## [1.6.1] — 2026-12-10
 
