@@ -1837,6 +1837,50 @@ def test_set_desired_capacity_reconciles_instances(autoscaling):
         autoscaling.delete_auto_scaling_group(AutoScalingGroupName=name, ForceDelete=True)
 
 
+def test_set_instance_protection(autoscaling):
+    name = _uid("asg-prot")
+    autoscaling.create_auto_scaling_group(
+        AutoScalingGroupName=name, MinSize=0, MaxSize=1, DesiredCapacity=1, AvailabilityZones=["us-east-1a"],
+        LaunchConfigurationName="dummy-lc", NewInstancesProtectedFromScaleIn=True)
+    try:
+        iid = autoscaling.describe_auto_scaling_groups(AutoScalingGroupNames=[name])["AutoScalingGroups"][0]["Instances"][0]["InstanceId"]
+        autoscaling.set_instance_protection(AutoScalingGroupName=name, InstanceIds=[iid], ProtectedFromScaleIn=False)
+        g = autoscaling.describe_auto_scaling_groups(AutoScalingGroupNames=[name])["AutoScalingGroups"][0]
+        assert g["NewInstancesProtectedFromScaleIn"] is True
+        assert g["Instances"][0]["ProtectedFromScaleIn"] is False
+        inst = autoscaling.describe_auto_scaling_instances(InstanceIds=[iid])["AutoScalingInstances"][0]
+        assert inst["ProtectedFromScaleIn"] is False
+        # Captured, us-east-2, 2026-12-09.
+        with pytest.raises(ClientError) as exc:
+            autoscaling.set_instance_protection(AutoScalingGroupName="no-such-asg", InstanceIds=[iid], ProtectedFromScaleIn=False)
+        assert exc.value.response["Error"]["Code"] == "ValidationError"
+        assert exc.value.response["Error"]["Message"] == "AutoScalingGroup name not found - AutoScalingGroup no-such-asg not found"
+    finally:
+        autoscaling.delete_auto_scaling_group(AutoScalingGroupName=name, ForceDelete=True)
+
+
+def test_protected_instance_scales_in_once_unprotected(autoscaling):
+    # terraform-provider-aws destroys a group with protect_from_scale_in this way (drainGroup): capacity 0, then
+    # SetInstanceProtection(false) for the protected instances, wait for 0 instances, delete.
+    name = _uid("asg-drain")
+    autoscaling.create_auto_scaling_group(
+        AutoScalingGroupName=name, MinSize=0, MaxSize=2, DesiredCapacity=2, AvailabilityZones=["us-east-1a"],
+        LaunchConfigurationName="dummy-lc", NewInstancesProtectedFromScaleIn=True)
+    try:
+        ids = [i["InstanceId"] for i in
+               autoscaling.describe_auto_scaling_groups(AutoScalingGroupNames=[name])["AutoScalingGroups"][0]["Instances"]]
+        autoscaling.update_auto_scaling_group(AutoScalingGroupName=name, MinSize=0, MaxSize=0, DesiredCapacity=0)
+        # A protected instance stays InService at DesiredCapacity 0 (captured, us-east-2, 2026-12-09).
+        g = autoscaling.describe_auto_scaling_groups(AutoScalingGroupNames=[name])["AutoScalingGroups"][0]
+        assert [(i["InstanceId"], i["LifecycleState"]) for i in g["Instances"]] == [(i, "InService") for i in ids]
+        # Unprotected, it scales in and the group deletes without ForceDelete (captured, us-east-2, 2026-12-09).
+        autoscaling.set_instance_protection(AutoScalingGroupName=name, InstanceIds=ids, ProtectedFromScaleIn=False)
+        assert autoscaling.describe_auto_scaling_groups(AutoScalingGroupNames=[name])["AutoScalingGroups"][0]["Instances"] == []
+        autoscaling.delete_auto_scaling_group(AutoScalingGroupName=name)
+    finally:
+        autoscaling.delete_auto_scaling_group(AutoScalingGroupName=name, ForceDelete=True)
+
+
 def test_update_asg_reconciles_instances(autoscaling):
     name = _uid("asg-upd-cap")
     autoscaling.create_auto_scaling_group(
