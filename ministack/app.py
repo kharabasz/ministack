@@ -2372,6 +2372,23 @@ async def _handle_alb_request(
     raw_path: str | None = None,
 ):
     """Handle ALB data-plane requests for host-based and /_alb-prefixed addressing."""
+    resolved = _resolve_alb_request(host, path, raw_path)
+    if resolved is None:
+        return None
+    load_balancer, dispatch_path, raw_dispatch_path, alb_port = resolved
+
+    try:
+        return await _get_module("alb").dispatch_request(
+            load_balancer, method, dispatch_path, headers, body, query_params, alb_port,
+            raw_query_string=raw_query_string, raw_path=raw_dispatch_path,
+        )
+    except Exception as e:
+        logger.exception("Error in ALB data-plane dispatch: %s", e)
+        return 500, {"Content-Type": "application/json"}, json.dumps({"message": str(e)}).encode()
+
+
+def _resolve_alb_request(host: str, path: str, raw_path: str | None):
+    """(load balancer, path for its rules, raw path, listener port) for an ALB data-plane request, or None."""
     if not _is_potential_alb_request(host, path):
         return None
 
@@ -2402,15 +2419,7 @@ async def _handle_alb_request(
             alb_port = int(host.rsplit(":", 1)[-1])
         except ValueError:
             pass
-
-    try:
-        return await alb_module.dispatch_request(
-            load_balancer, method, dispatch_path, headers, body, query_params, alb_port,
-            raw_query_string=raw_query_string, raw_path=raw_dispatch_path,
-        )
-    except Exception as e:
-        logger.exception("Error in ALB data-plane dispatch: %s", e)
-        return 500, {"Content-Type": "application/json"}, json.dumps({"message": str(e)}).encode()
+    return load_balancer, dispatch_path, raw_dispatch_path, alb_port
 
 
 _ACCESS_POINT_HOST_RE = re.compile(r"^(?P<name>[a-z0-9-]+)-(?P<account>\d{12})$")
@@ -3685,6 +3694,26 @@ async def app(scope, receive, send):
         parsed = _parse_execute_api_url(ws_host, ws_path)
         appsync_rt_m = _APPSYNC_REALTIME_RE.match(ws_host)
         iot_ws_m = _IOT_DATA_WS_RE.search(ws_host) and _ws_has_mqtt_subprotocol(ws_headers)
+        alb_ws = (None if parsed or appsync_rt_m or iot_ws_m
+                  else _resolve_alb_request(ws_host, ws_path, scope["raw_path"].decode("latin-1")
+                                            if scope.get("raw_path") else None))
+        if alb_ws:
+            set_request_client_ip((scope.get("client") or ("127.0.0.1",))[0])
+            if scope.get("scheme") == "wss":
+                ws_headers.setdefault("x-forwarded-proto", "https")
+            load_balancer, dispatch_path, raw_dispatch_path, alb_port = alb_ws
+            try:
+                await _get_module("alb").handle_websocket(
+                    load_balancer, dispatch_path, ws_headers, ws_query, alb_port, receive, send,
+                    scope.get("extensions"), raw_query_string=scope.get("query_string", b"").decode("utf-8"),
+                    raw_path=raw_dispatch_path)
+            except Exception:
+                logger.exception("Error in ALB WebSocket dispatch")
+                try:
+                    await send({"type": "websocket.close", "code": 1011})
+                except Exception:
+                    pass
+            return
         if not parsed and not appsync_rt_m and not iot_ws_m:
             msg = await receive()
             if msg.get("type") == "websocket.connect":
