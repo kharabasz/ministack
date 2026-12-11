@@ -43,7 +43,7 @@ import time
 from urllib.parse import parse_qs
 from xml.sax.saxutils import escape as xml_escape
 
-from ministack.core import container_reaper
+from ministack.core import container_reaper, elasticache_iam
 from ministack.core.arn import ArnParseError, parse_arn
 from ministack.core.concurrency import resource_lock, run_offloop, spawn_background
 from ministack.core.responses import (
@@ -852,6 +852,7 @@ def _teardown_containers(docker_client, container_ids):
             c.remove(v=True)
         except Exception as e:
             logger.warning("ElastiCache: cleanup failed for %s: %s", cid, e)
+        elasticache_iam.stop_proxy(cid)
 
 
 def _build_real_cluster_rg(rg_id, engine, engine_version, num_node_groups, replicas_per_shard,
@@ -2600,7 +2601,8 @@ def _finish_serverless_acl(container, name, acl):
         raise RuntimeError(f"{name}: ACL LOAD answered {result.output[:200]!r}")
 
 
-def _spawn_serverless_container(name, engine, full_version, host_port, labels, wait=True, acl=_OPEN_DEFAULT_ACL):
+def _spawn_serverless_container(name, engine, full_version, host_port, labels, wait=True, acl=_OPEN_DEFAULT_ACL,
+                                announce_endpoint=None):
     """Start a TLS-only Valkey/Redis container and return ``(address, port, id)``.
 
     Raises on any failure, after removing what it started: a serverless cache
@@ -2645,7 +2647,7 @@ def _spawn_serverless_container(name, engine, full_version, host_port, labels, w
         ca_pem, ca_key = _ensure_serverless_ca()
         cert_pem, key_pem, _public = sign_leaf_certificate(
             ca_pem, ca_key, common_name=dns_names[0], san_dns=dns_names, san_ips=ips)
-        announce = _serverless_announce_flags(address, port)
+        announce = _serverless_announce_flags(*(announce_endpoint or (address, port)))
         bootstrap = acl != _OPEN_DEFAULT_ACL
         _write_acl_file(container, _bootstrap_acl(acl))
         if not container.put_archive("/", _serverless_tls_archive(ca_pem, cert_pem, key_pem, announce)):
@@ -2661,9 +2663,10 @@ def _spawn_serverless_container(name, engine, full_version, host_port, labels, w
     return address, port, container.id
 
 
-def _acl_setuser(user, deny=()):
+def _acl_setuser(user, deny=(), iam_password_hash=None):
     """ACL SETUSER for an ElastiCache user: its access string, then its passwords (stored hashed).
-    An iam user's token is not checked, as with AUTH=false elsewhere."""
+    An iam user gets ``iam_password_hash`` when a proxy checks its token (AUTH=true), else no
+    password, as with AUTH=false elsewhere."""
     tokens = _acl_split(user.get("AccessString", ""))  # as stored: NBSP stays inside a pattern
     # A string without channel rules gets all channels (real AWS, us-west-2: "on ~* +@all" is
     # "user app on ... ~* &* +@all" on the engine); reset alone would leave none. A string with a
@@ -2684,6 +2687,8 @@ def _acl_setuser(user, deny=()):
     rules += deny
     if user.get("Authentication", {}).get("Type") == "password" and user.get("_PasswordHashes"):
         rules += [f"#{h}" for h in user["_PasswordHashes"]]
+    elif iam_password_hash and user.get("Authentication", {}).get("Type") == "iam":
+        rules.append(f"#{iam_password_hash}")
     else:
         rules.append("nopass")
     return ["ACL", "SETUSER", user.get("UserName") or user["UserId"], *rules]
@@ -2702,7 +2707,7 @@ def _engine_user_name_ok(user):
     return bool(re.fullmatch(r"[^\s\x00-\x1f\x7f]+", user.get("UserName") or user.get("UserId") or ""))
 
 
-def _user_group_acl_commands(account_id, region, group_ids, deny=()):
+def _user_group_acl_commands(account_id, region, group_ids, deny=(), iam_password_hash=None):
     """The engine ACL for a cache with user groups: the groups' users, then `default` last. Groups
     without a user named default turn it off (AWS RBAC docs: attaching a Valkey user group disables it)."""
     if not any(group_ids or []):
@@ -2716,8 +2721,8 @@ def _user_group_acl_commands(account_id, region, group_ids, deny=()):
                            u.get("UserId"))
     users = [u for u in users if _engine_user_name_ok(u)]
     default = next((u for u in users if u.get("UserName") == "default"), None)
-    commands = [_acl_setuser(u, deny) for u in users if u.get("UserName") != "default"]
-    commands.append(_acl_setuser(default, deny) if default else ["ACL", "SETUSER", "default", "reset", "&*"])
+    commands = [_acl_setuser(u, deny, iam_password_hash) for u in users if u.get("UserName") != "default"]
+    commands.append(_acl_setuser(default, deny, iam_password_hash) if default else ["ACL", "SETUSER", "default", "reset", "&*"])
     return commands
 
 
@@ -2727,14 +2732,14 @@ _ACL_DENY = ("-acl|setuser", "-acl|deluser", "-acl|load", "-acl|save", "-config"
 _ACL_DENY_V6 = ("-acl", "-config")
 
 
-def _engine_acl(rg, account_id, region):
+def _engine_acl(rg, account_id, region, iam_password_hash=None):
     """The ACL file of a replication group's engines: the groups' users only, or, with no group
     attached, `default` open or with the AUTH tokens. None for Redis below 6, which has no ACL."""
     major = (rg.get("EngineVersion") or "7").split(".")[0]
     if rg.get("Engine") == "redis" and major.isdigit() and int(major) < 6:
         return None
     deny = _ACL_DENY_V6 if rg.get("Engine") == "redis" and major.isdigit() and int(major) < 7 else _ACL_DENY
-    commands = _user_group_acl_commands(account_id, region, rg.get("UserGroupIds"), deny)
+    commands = _user_group_acl_commands(account_id, region, rg.get("UserGroupIds"), deny, iam_password_hash)
     if not commands:
         tokens = [] if rg.get("_auth_optional") else rg.get("_auth_tokens") or []
         commands = [["ACL", "SETUSER", "default", "reset", "on", "~*", "&*", "+@all",
@@ -2812,11 +2817,14 @@ def _start_serverless_container(record, account_id, region, wait=True):
     was deleted meanwhile — then the container is removed instead."""
     name = record["ServerlessCacheName"]
     acl = _serverless_acl(record, account_id, region)
+    # With the proxy, it listens on the endpoint port and the engine gets a port of its own, kept across restarts.
+    proxy = (_proxy_address(), record["_host_port"]) if _iam_proxy_enabled() else None
+    engine_port = record.setdefault("_engine_port", _next_host_port()) if proxy else record["_host_port"]
     address, port, cid = _spawn_serverless_container(
         name=_serverless_container_name(account_id, region, name),
         engine=record["Engine"],
         full_version=record["FullEngineVersion"],
-        host_port=record["_host_port"],
+        host_port=engine_port,
         labels={
             **container_reaper.own_labels("elasticache"),
             "serverless_cache": name,
@@ -2824,8 +2832,16 @@ def _start_serverless_container(record, account_id, region, wait=True):
             "region": region,
         },
         wait=wait,
+        announce_endpoint=proxy,
         **({"acl": acl} if acl != _OPEN_DEFAULT_ACL else {}),
     )
+    if proxy:
+        try:
+            _start_iam_proxy(record, account_id, region, cid, proxy, (address, port))
+        except Exception:
+            _teardown_containers(_get_docker(), [cid])
+            raise
+        address, port = proxy
     with resource_lock("elasticache-serverless", f"{account_id}/{region}/{name}"):
         orphaned = _serverless_caches.get_scoped(account_id, region, name) is not record
         if not orphaned:
@@ -2839,13 +2855,56 @@ def _start_serverless_container(record, account_id, region, wait=True):
         _apply_serverless_acl(record, account_id, region)
 
 
+def _iam_proxy_enabled():
+    """With AUTH=true a serverless cache's endpoint is a proxy that checks iam users' tokens, where clients can
+    reach it: MiniStack on the host, or on DOCKER_NETWORK. In a container without DOCKER_NETWORK only the engine's
+    published port is reachable, so the endpoint stays the engine's."""
+    if os.environ.get("AUTH", "false").lower() != "true":
+        return False
+    return bool(DOCKER_NETWORK) or not (os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv"))
+
+
+def _proxy_address():
+    """Where clients reach a proxy in this process: MiniStack's own address on DOCKER_NETWORK, else MINISTACK_HOST."""
+    if DOCKER_NETWORK:
+        try:
+            me = _get_docker().containers.get(os.environ.get("HOSTNAME", ""))
+            ip = me.attrs["NetworkSettings"]["Networks"].get(DOCKER_NETWORK, {}).get("IPAddress")
+            if ip:
+                return ip
+        except Exception:
+            pass
+    return _MINISTACK_HOST
+
+
+def _start_iam_proxy(record, account_id, region, cid, proxy, backend):
+    from ministack.core.x509_utils import sign_leaf_certificate
+
+    names = [n for n in dict.fromkeys((proxy[0], "localhost", _MINISTACK_HOST, "127.0.0.1")) if n]
+    ca_pem, ca_key = _ensure_serverless_ca()
+    cert_pem, key_pem, _public = sign_leaf_certificate(
+        ca_pem, ca_key, common_name=names[0],
+        san_dns=[n for n in names if not _is_ip(n)], san_ips=[n for n in names if _is_ip(n)])
+
+    def is_iam_user(name):
+        group = _user_groups.get_scoped(account_id, region, record.get("UserGroupId") or "") or {}
+        users = (_users.get_scoped(account_id, region, uid) for uid in group.get("UserIds", []))
+        return any(u and (u.get("UserName") or u.get("UserId")) == name
+                   and u.get("Authentication", {}).get("Type") == "iam" for u in users)
+
+    elasticache_iam.start_proxy(cid, proxy[1], cache_name=record["ServerlessCacheName"], account_id=account_id,
+                                region=region, backend=backend, cert_pem=cert_pem, key_pem=key_pem,
+                                is_iam_user=is_iam_user)
+
+
 def _serverless_acl(record, account_id, region):
     """The ACL file of a serverless cache: its user group's users with the restricted-command deny list, or
     `default` open when no group is attached."""
     if not record.get("UserGroupId"):
         return _OPEN_DEFAULT_ACL
     return _engine_acl({"Engine": record["Engine"], "EngineVersion": record.get("FullEngineVersion") or "7",
-                        "UserGroupIds": [record["UserGroupId"]]}, account_id, region) or _OPEN_DEFAULT_ACL
+                        "UserGroupIds": [record["UserGroupId"]]}, account_id, region,
+                       elasticache_iam.INTERNAL_PASSWORD_HASH if _iam_proxy_enabled() else None) or _OPEN_DEFAULT_ACL
 
 
 def _apply_serverless_acl(record, account_id, region):

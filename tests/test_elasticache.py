@@ -1978,6 +1978,18 @@ def _tls_session(endpoint, ca_file, *commands):
     return replies
 
 
+def _iam_token(ec, cache_name, user, expires=900):
+    """An ElastiCache IAM token (AWS docs, "Authenticating with IAM"): a SigV4 presigned connect for ``user``
+    on serverless cache ``cache_name``, without the scheme."""
+    from botocore.auth import SigV4QueryAuth
+    from botocore.awsrequest import AWSRequest
+
+    request = AWSRequest(method="GET", url=f"https://{cache_name}/?Action=connect&User={user}&ResourceType=ServerlessCache")
+    credentials = ec._request_signer._credentials.get_frozen_credentials()
+    SigV4QueryAuth(credentials, "elasticache", ec.meta.region_name, expires=expires).add_auth(request)
+    return request.url.removeprefix("https://")
+
+
 def _docker_reachable():
     try:
         import docker
@@ -2011,7 +2023,7 @@ def test_serverless_cache_user_group_enforces_acl(ec, tmp_path):
         assert _tls_session(ep, ca, ("AUTH", "default", pw), ("AUTH", pw)) == [wrongpass, wrongpass]
         assert _tls_session(ep, ca, ("AUTH", pw_user, pw), ("ACL", "WHOAMI"), ("SET", "k", "v")) == [
             b"+OK\r\n", f"${len(pw_user)}\r\n{pw_user}\r\n".encode(), b"+OK\r\n"]
-        assert _tls_session(ep, ca, ("AUTH", iam_user, f"{name}/?Action=connect&User={iam_user}"), ("PING",)) == [
+        assert _tls_session(ep, ca, ("AUTH", iam_user, _iam_token(ec, name, iam_user)), ("PING",)) == [
             b"+OK\r\n", b"+PONG\r\n"]
         ro = _tls_session(ep, ca, ("AUTH", ro_user, pw), ("GET", "app:1"), ("SET", "app:1", "x"))
         assert ro[:2] == [b"+OK\r\n", b"$-1\r\n"] and ro[2].startswith(b"-NOPERM")
@@ -2020,6 +2032,45 @@ def test_serverless_cache_user_group_enforces_acl(ec, tmp_path):
         ec.delete_serverless_cache(ServerlessCacheName=name)
         ec.delete_user_group(UserGroupId=group)
         for user in (pw_user, iam_user, ro_user):
+            ec.delete_user(UserId=user)
+
+
+@pytest.mark.auth_contract
+@pytest.mark.skipif(not _docker_reachable(), reason="needs Docker for the serverless cache container")
+def test_serverless_cache_iam_user_token_checked_with_auth(ec, tmp_path, auth_enabled):
+    """kharabasz/ministack#55: with AUTH=true an iam user authenticates only with its own current token for
+    this cache; a token for another user, an expired one or a string that is not a token gets the engine's
+    WRONGPASS. With AUTH=false the token is not checked."""
+    uid = _uid()
+    me, other, group, name = f"u-iam-{uid}", f"u-oth-{uid}", f"g-{uid}", f"sls-iam-{uid}"
+    for user in (me, other):
+        ec.create_user(UserId=user, UserName=user, Engine="valkey", AccessString="on ~* +@all",
+                       AuthenticationMode={"Type": "iam"})
+    ec.create_user_group(UserGroupId=group, Engine="valkey", UserIds=["default", me])
+    ec.create_serverless_cache(ServerlessCacheName=name, Engine="valkey", MajorEngineVersion="8", UserGroupId=group)
+    try:
+        cache = _wait_serverless(ec, name)
+        assert cache["Status"] == "available"
+        ep, ca = cache["Endpoint"], _serverless_ca_file(tmp_path)
+        ok, wrongpass = b"+OK\r\n", b"-WRONGPASS invalid username-password pair or user is disabled.\r\n"
+        refused = wrongpass if auth_enabled else ok
+        expired = _iam_token(ec, name, me, expires=1)
+        time.sleep(2)
+        assert _tls_session(ep, ca, ("AUTH", me, _iam_token(ec, name, me)), ("SET", "k", "v"), ("GET", "k")) == [
+            ok, ok, b"$1\r\nv\r\n"]
+        assert _tls_session(ep, ca, ("AUTH", me, _iam_token(ec, name, other))) == [refused]
+        assert _tls_session(ep, ca, ("AUTH", me, _iam_token(ec, name + "-x", me))) == [refused]
+        assert _tls_session(ep, ca, ("AUTH", me, expired)) == [refused]
+        assert _tls_session(ep, ca, ("AUTH", me, "not-a-token-at-all")) == [refused]
+        assert _tls_session(ep, ca, ("AUTH", other, _iam_token(ec, name, other))) == [wrongpass]  # not in the group
+        hello = _tls_session(ep, ca, ("HELLO", "3", "AUTH", me, _iam_token(ec, name, other)))[0]
+        assert (hello == wrongpass) is auth_enabled
+        hello, slots = _tls_session(ep, ca, ("HELLO", "2", "AUTH", me, _iam_token(ec, name, me)), ("CLUSTER", "SLOTS"))
+        assert hello.startswith(b"*") and f"{ep['Address']}".encode() in slots and f":{ep['Port']}".encode() in slots
+    finally:
+        ec.delete_serverless_cache(ServerlessCacheName=name)
+        ec.delete_user_group(UserGroupId=group)
+        for user in (me, other):
             ec.delete_user(UserId=user)
 
 
@@ -2174,7 +2225,7 @@ def test_serverless_cache_user_pubsub_channels(ec, tmp_path, engine, major):
             return reply == valkey_nochan
 
         def auth(user):
-            return ("AUTH", user, f"{name}/?Action=connect&User={user}")
+            return ("AUTH", user, _iam_token(ec, name, user))
 
         def subscribe_and_publish(user, channel):
             ctx = ssl.create_default_context(cafile=ca)
@@ -2249,7 +2300,7 @@ def test_serverless_cache_default_user_pubsub_channels(ec, tmp_path, engine, maj
         reader = users["on ~* +@all"]
         for access, other in users.items():
             channels = _AWS_ACL_CHANNELS_WITH_DEFAULT[access]
-            reply = _tls_session(ep, ca, ("AUTH", reader, f"{name}/?Action=connect&User={reader}"),
+            reply = _tls_session(ep, ca, ("AUTH", reader, _iam_token(ec, name, reader)),
                                  ("ACL", "GETUSER", other))[1]
             assert f"$8\r\nchannels\r\n${len(channels)}\r\n{channels}\r\n$9\r\nselectors\r\n".encode() in reply, access
     finally:
@@ -3064,7 +3115,7 @@ def test_serverless_cache_deleted_while_provisioning_leaves_no_container(fake_do
 
     started, release, finished = threading.Event(), threading.Event(), threading.Event()
 
-    def fake_spawn(name, engine, full_version, host_port, labels, wait=True):
+    def fake_spawn(name, engine, full_version, host_port, labels, wait=True, **_):
         started.set()
         release.wait(timeout=10)
         container = fake_docker.containers.run(name=name, labels=labels)
@@ -3139,17 +3190,21 @@ def test_serverless_cache_persists_and_respawns_on_the_same_port(monkeypatch):
 
     spawned = []
 
-    def fake_spawn(name, engine, full_version, host_port, labels, wait=True):
+    def fake_spawn(name, engine, full_version, host_port, labels, wait=True, **_):
         spawned.append((name, engine, full_version, host_port, labels["region"], wait))
         return "localhost", host_port, "cid-new"
     monkeypatch.setattr(ec, "_spawn_serverless_container", fake_spawn)
     monkeypatch.setattr(ec, "_get_docker", lambda: object())
 
+    monkeypatch.setattr(ec.elasticache_iam, "start_proxy", lambda *a, **kw: None)
+
     ec.load_persisted_state(state)
     ec._ensure_live_containers()
-    assert spawned == [("ministack-elasticache-serverless-000000000000-us-west-2-kept",
-                        "valkey", "8.1", 16400, "us-west-2", False)]
     restored = ec._serverless_caches.get_scoped("000000000000", "us-west-2", "kept")
+    # with AUTH=true the token-checking proxy holds the endpoint port and the engine gets one of its own
+    engine_port = restored.get("_engine_port", 16400)
+    assert spawned == [("ministack-elasticache-serverless-000000000000-us-west-2-kept",
+                        "valkey", "8.1", engine_port, "us-west-2", False)]
     assert restored["_docker_container_id"] == "cid-new"
     assert restored["Endpoint"] == {"Address": "localhost", "Port": 16400}
     assert "cid-new" in ec._live_container_ids()
@@ -3797,3 +3852,20 @@ def test_elasticache_failed_replication_group_respawn_drops_the_stale_address(mo
         fallback, fallback, fallback)
     assert "failed to respawn node group(s) 0001 of replication group rg-1" in caplog.text
     assert "respawned containers for replication group rg-1" not in caplog.text
+
+
+@pytest.mark.parametrize("auth, network, in_container, enabled", [
+    ("true", "", False, True),
+    ("true", "net", True, True),
+    ("true", "", True, False),
+    ("false", "net", False, False),
+])
+def test_serverless_iam_proxy_only_where_clients_reach_it(monkeypatch, auth, network, in_container, enabled):
+    from ministack.services import elasticache as _ec
+
+    monkeypatch.setenv("AUTH", auth)
+    monkeypatch.setattr(_ec, "DOCKER_NETWORK", network)
+    real_exists = _ec.os.path.exists
+    monkeypatch.setattr(_ec.os.path, "exists",
+                        lambda p: in_container if p in ("/.dockerenv", "/run/.containerenv") else real_exists(p))
+    assert _ec._iam_proxy_enabled() is enabled
