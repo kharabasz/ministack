@@ -1940,6 +1940,26 @@ def _wait_serverless(ec, name, timeout=180):
         time.sleep(0.5)
 
 
+@pytest.mark.data_plane
+def test_serverless_cache_recreated_under_same_name_keeps_endpoint(ec):
+    """A serverless cache deleted and created again under the same name has the same endpoint, as on AWS."""
+    name = f"sl-same-endpoint-{_uuid_mod.uuid4().hex[:8]}"
+    ec.create_serverless_cache(ServerlessCacheName=name, Engine="redis")
+    first = _wait_serverless(ec, name)
+    assert first["Status"] == "available"
+    ec.delete_serverless_cache(ServerlessCacheName=name)
+    with pytest.raises(ClientError) as exc:
+        ec.describe_serverless_caches(ServerlessCacheName=name)
+    assert exc.value.response["Error"]["Code"] == "ServerlessCacheNotFoundFault"
+    ec.create_serverless_cache(ServerlessCacheName=name, Engine="redis")
+    try:
+        second = _wait_serverless(ec, name)
+        assert second["Status"] == "available"
+        assert second["Endpoint"] == first["Endpoint"]
+    finally:
+        ec.delete_serverless_cache(ServerlessCacheName=name)
+
+
 def _serverless_ca_file(tmp_path):
     import urllib.request
     with urllib.request.urlopen(f"{ENDPOINT}/_ministack/elasticache/ca.pem", timeout=10) as resp:
