@@ -561,6 +561,78 @@ def test_ecs_bridge_task_reads_its_role_and_keeps_its_published_port(ecs):
 
 @requires_ecs_docker
 @pytest.mark.data_plane
+@pytest.mark.serial
+def test_ecs_awsvpc_task_reads_its_role_under_use_ssl():
+    import socket
+    import ssl
+    import subprocess
+    import sys
+    import urllib.request
+
+    import boto3
+    import docker
+    client = docker.from_env()
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "ministack.app"],
+        env={**os.environ, "USE_SSL": "1", "GATEWAY_PORT": str(port), "LOG_LEVEL": "WARNING"},
+        cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
+    )
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+
+    def healthy():
+        try:
+            return urllib.request.urlopen(f"https://127.0.0.1:{port}/_ministack/health", context=ctx, timeout=2).status == 200
+        except OSError:
+            return False
+
+    ecs = task_arn = None
+    try:
+        _wait_until(healthy, timeout=60)
+        ecs = boto3.client("ecs", endpoint_url=f"https://127.0.0.1:{port}", region_name="us-east-1", verify=False,
+                           aws_access_key_id="test", aws_secret_access_key="test")
+        role_arn = "arn:aws:iam::000000000000:role/creds-tls-role"
+        ecs.create_cluster(clusterName="creds-tls")
+        ecs.register_task_definition(
+            family="creds-tls", networkMode="awsvpc", requiresCompatibilities=["FARGATE"],
+            cpu="256", memory="512", taskRoleArn=role_arn,
+            containerDefinitions=[{"name": "app", "image": "alpine:3", "essential": True, "command": [
+                "sh", "-c", 'wget -q -T 10 -O - "http://169.254.170.2$AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"; '
+                'echo; echo CREDSEND']}],
+        )
+        task_arn = ecs.run_task(
+            cluster="creds-tls", taskDefinition="creds-tls", launchType="FARGATE",
+            networkConfiguration={"awsvpcConfiguration": {"subnets": ["subnet-test"]}},
+        )["tasks"][0]["taskArn"]
+        name = f"ministack-ecs-{task_arn.rsplit('/', 1)[-1][:8]}-app"
+
+        def logs():
+            try:
+                return client.containers.get(name).logs().decode()
+            except docker.errors.NotFound:
+                return ""
+
+        _wait_until(lambda: "CREDSEND" in logs(), timeout=120)
+        assert json.loads(logs().split("\n")[0])["RoleArn"] == role_arn
+    finally:
+        if task_arn:
+            ecs.stop_task(cluster="creds-tls", task=task_arn)
+            _wait_until(lambda: not client.containers.list(all=True, filters={"name": name[:-len("-app")]}), timeout=30)
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+@requires_ecs_docker
+@pytest.mark.data_plane
 def test_ecs_awsvpc_task_containers_share_localhost(ecs):
     import docker
     client = docker.from_env()

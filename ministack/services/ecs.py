@@ -59,6 +59,7 @@ from ministack.core.responses import (
     now_iso,
     request_scope,
 )
+from ministack.core.tls import use_ssl_enabled
 from ministack.services import ecr, ecs_metadata, imds, secretsmanager
 
 logger = logging.getLogger("ecs")
@@ -1994,6 +1995,12 @@ _PAUSE_IMAGE = "registry.k8s.io/pause:3.10"
 # holder routes that address to a per-task container that owns it and forwards to us, so the task's ports stay free.
 _CREDS_IMAGE = "busybox:1.37"
 _CREDS_SCRIPT = "ip addr add 169.254.170.2/32 dev lo && exec nc -lk -s 169.254.170.2 -p 80 -e nc {host} {port}"
+_CREDS_TLS_SCRIPT = (
+    "ip addr add 169.254.170.2/32 dev lo && exec nc -lk -s 169.254.170.2 -p 80 -e sh -c '"
+    'd=$(mktemp -d) && mkfifo "$d/w" "$d/r" && {{ nc {host} {port} <"$d/w" >"$d/r" & }} && '
+    'exec 3>"$d/w" 4<"$d/r" && rm -r "$d" && exec ssl_client -s 3 -r 4'
+    "'"
+)
 _ROUTE_SCRIPT = "ip route add 169.254.170.2/32 via {ip} && exec sleep 2147483647"
 
 
@@ -2019,7 +2026,8 @@ def _start_task_credentials(task, td, docker_client, ecs_network, ministack_net_
         labels=_task_container_labels(td, task_arn, cluster_arn, "~internal~ecs~credentials"),
         network=ecs_network,
         cap_add=["NET_ADMIN"],
-        command=["sh", "-c", _CREDS_SCRIPT.format(host=ministack_net_ip or "host.docker.internal", port=port)],
+        command=["sh", "-c", (_CREDS_TLS_SCRIPT if use_ssl_enabled() else _CREDS_SCRIPT).format(
+            host=ministack_net_ip or "host.docker.internal", port=port)],
     )
     if not ministack_net_ip:
         kwargs["extra_hosts"] = {"host.docker.internal": "host-gateway"}
