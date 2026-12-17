@@ -336,7 +336,7 @@ def _apply_current_promotion(secret, new_vid):
     """
     Promote *new_vid* to AWSCURRENT.
     * old AWSCURRENT  →  AWSPREVIOUS
-    * old AWSPREVIOUS  →  removed (version pruned when stageless)
+    * old AWSPREVIOUS  →  removed (a version left with no label is kept, deprecated)
     """
     old_curr_vid = None
     old_prev_vid = None
@@ -352,8 +352,6 @@ def _apply_current_promotion(secret, new_vid):
         stages = secret["Versions"][old_prev_vid]["Stages"]
         if "AWSPREVIOUS" in stages:
             stages.remove("AWSPREVIOUS")
-        if not stages:
-            del secret["Versions"][old_prev_vid]
 
     if old_curr_vid and old_curr_vid in secret["Versions"]:
         stages = secret["Versions"][old_curr_vid]["Stages"]
@@ -829,9 +827,10 @@ def _get_secret_value(data):
         "ARN": secret["ARN"],
         "Name": secret["Name"],
         "VersionId": vid,
-        "VersionStages": list(ver["Stages"]),
         "CreatedDate": ver["CreatedDate"],
     }
+    if ver["Stages"]:
+        result["VersionStages"] = list(ver["Stages"])
     if ver.get("SecretString") is not None:
         result["SecretString"] = ver["SecretString"]
     if ver.get("SecretBinary") is not None:
@@ -1353,7 +1352,8 @@ def _list_secret_version_ids(data):
     max_results = min(data.get("MaxResults", 100), 100)
     next_token = data.get("NextToken")
 
-    all_vids = sorted(secret["Versions"].keys())
+    include_deprecated = data.get("IncludeDeprecated", False)
+    all_vids = sorted(vid for vid, ver in secret["Versions"].items() if include_deprecated or ver["Stages"])
     start = 0
     if next_token:
         try:
@@ -1365,11 +1365,10 @@ def _list_secret_version_ids(data):
     versions = []
     for vid in page:
         ver = secret["Versions"][vid]
-        versions.append({
-            "VersionId": vid,
-            "VersionStages": list(ver["Stages"]),
-            "CreatedDate": ver["CreatedDate"],
-        })
+        entry = {"VersionId": vid, "CreatedDate": ver["CreatedDate"]}
+        if ver["Stages"]:
+            entry["VersionStages"] = list(ver["Stages"])
+        versions.append(entry)
 
     resp: dict = {
         "ARN": secret["ARN"],

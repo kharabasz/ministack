@@ -1075,6 +1075,29 @@ def test_secretsmanager_list_secret_version_ids(sm):
     resp = sm.list_secret_version_ids(SecretId="qa-sm-versions")
     assert len(resp["Versions"]) >= 2
 
+def test_secretsmanager_version_without_label_is_kept(sm):
+    """A version that loses its last label stays readable by id and can be labelled again; only IncludeDeprecated lists it."""
+    first = sm.create_secret(Name="qa-sm-deprecated-version", SecretString="one")["VersionId"]
+    try:
+        sm.put_secret_value(SecretId="qa-sm-deprecated-version", SecretString="two")
+        third = sm.put_secret_value(SecretId="qa-sm-deprecated-version", SecretString="three")["VersionId"]
+        listed = sm.list_secret_version_ids(SecretId="qa-sm-deprecated-version")["Versions"]
+        assert first not in [v["VersionId"] for v in listed]
+        deprecated = sm.list_secret_version_ids(SecretId="qa-sm-deprecated-version", IncludeDeprecated=True)["Versions"]
+        assert "VersionStages" not in next(v for v in deprecated if v["VersionId"] == first)
+        assert first not in sm.describe_secret(SecretId="qa-sm-deprecated-version")["VersionIdsToStages"]
+        old = sm.get_secret_value(SecretId="qa-sm-deprecated-version", VersionId=first)
+        assert old["SecretString"] == "one" and "VersionStages" not in old
+        sm.update_secret_version_stage(
+            SecretId="qa-sm-deprecated-version", VersionStage="AWSCURRENT", MoveToVersionId=first, RemoveFromVersionId=third,
+        )
+        current = sm.get_secret_value(SecretId="qa-sm-deprecated-version")
+        assert (current["VersionId"], current["SecretString"], current["VersionStages"]) == (first, "one", ["AWSCURRENT"])
+        stages = sm.describe_secret(SecretId="qa-sm-deprecated-version")["VersionIdsToStages"]
+        assert stages == {first: ["AWSCURRENT"], third: ["AWSPREVIOUS"]}
+    finally:
+        sm.delete_secret(SecretId="qa-sm-deprecated-version", ForceDeleteWithoutRecovery=True)
+
 def test_secretsmanager_update_secret_version_stage_moves_current(sm):
     """UpdateSecretVersionStage can move AWSCURRENT and refresh AWSPREVIOUS."""
     first = sm.create_secret(Name="qa-sm-stage-move-current", SecretString="v1")
@@ -1134,8 +1157,8 @@ def test_secretsmanager_update_secret_version_stage_moves_and_removes_custom_lab
         RemoveFromVersionId=first_vid,
     )
 
-    versions = sm.list_secret_version_ids(SecretId="qa-sm-stage-custom")["Versions"]
-    version_stages = {v["VersionId"]: set(v["VersionStages"]) for v in versions}
+    versions = sm.list_secret_version_ids(SecretId="qa-sm-stage-custom", IncludeDeprecated=True)["Versions"]
+    version_stages = {v["VersionId"]: set(v.get("VersionStages", [])) for v in versions}
     assert "BLUE" not in version_stages[first_vid]
     assert "BLUE" not in version_stages[second_vid]
 
