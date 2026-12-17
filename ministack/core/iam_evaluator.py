@@ -1657,12 +1657,13 @@ def resolve_caller_identity(access_key_id: str) -> dict | None:
         }
     session = sts_svc._sessions.get(access_key_id)
     if session is not None:
+        session_account = session.get("AccountId") or _account_from_arn(str(session.get("Arn", ""))) or account_id
         return {
             "accessKey": access_key_id,
-            "accountId": account_id,
+            "accountId": session_account,
             "userArn": session.get("Arn", ""),
             "userId": session.get("UserId", ""),
-            "principalOrgId": _principal_org_id(account_id),
+            "principalOrgId": _principal_org_id(session_account),
             "session": session,
         }
     key_record = iam_svc._access_keys.get_scoped(account_id, None, access_key_id)
