@@ -105,6 +105,7 @@ _snapshots = AccountRegionScopedDict()
 _users = AccountRegionScopedDict()
 _user_groups = AccountRegionScopedDict()
 _serverless_caches = AccountRegionScopedDict()
+_serverless_ports = AccountRegionScopedDict()  # name -> host port of a deleted cache, for a new cache of that name
 # Per-account+region event log under key "entries" so the list manipulation
 # stays simple and DescribeEvents never leaks cross-tenant or cross-region rows.
 _events = AccountRegionScopedDict()
@@ -140,6 +141,7 @@ def get_state():
         "snapshots": copy.deepcopy(_snapshots),
         "users": copy.deepcopy(_users),
         "user_groups": copy.deepcopy(_user_groups),
+        "serverless_ports": copy.deepcopy(_serverless_ports),
         "events": copy.deepcopy(_events),
         "port_counter": _port_counter[0],
         "serverless_ca": (
@@ -260,6 +262,7 @@ def _restore_state(data):
     _snapshots.update(data.get("snapshots", {}))
     _users.update(data.get("users", {}))
     _user_groups.update(data.get("user_groups", {}))
+    _serverless_ports.update(data.get("serverless_ports", {}))
     _events.update(data.get("events", {}))
     if "port_counter" in data:
         _port_counter[0] = data["port_counter"]
@@ -2964,7 +2967,10 @@ def _create_serverless_cache(p):
         return _error("InvalidParameterValue", "Invalid numeric parameter value.", 400)
 
     arn = _arn_serverless_cache(name)
-    host_port = _next_host_port()
+    from ministack.services.rds import _is_host_port_free
+    host_port = _serverless_ports.pop(name, None)
+    if not host_port or not _is_host_port_free(host_port):
+        host_port = _next_host_port()
     record = {
         "ServerlessCacheName": name,
         "Description": _p(p, "Description"),
@@ -3112,6 +3118,7 @@ def _delete_serverless_cache(p):
         if not cache:
             return _error("ServerlessCacheNotFoundFault", f"Serverless cache {name} not found.", 404)
         del _serverless_caches[name]
+        _serverless_ports[name] = cache["_host_port"]
         cache["Status"] = "deleting"
     docker_client = _get_docker()
     if docker_client:
@@ -4409,6 +4416,7 @@ def reset():
     _users.clear()
     _user_groups.clear()
     _serverless_caches.clear()
+    _serverless_ports.clear()
     _events.clear()
     _tags.clear()   # was missing from reset() — HIGH-severity gap from audit
     _pending_cluster_respawn.clear()
