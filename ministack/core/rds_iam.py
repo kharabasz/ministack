@@ -13,6 +13,7 @@ never issued over HTTP.
 import asyncio
 import datetime as dt
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -506,13 +507,35 @@ def _ber_read(data, pos):
     return tag, data[pos:pos + n], pos + n
 
 
+_checks = {}
+_check_key = secrets.token_bytes(32)
+
+
+def issue_check_capability(owner, check):
+    """A capability for ``owner``, an engine outside RDS whose logins ``check(user, token)`` decides."""
+    capability = hmac.new(_check_key, owner.encode(), hashlib.sha256).hexdigest()
+    _checks[capability.encode()] = check
+    return capability
+
+
 class _LdapBind(socketserver.BaseRequestHandler):
-    """Answers the simple bind PostgreSQL's ldap method sends. The DN is
+    """Answers the simple bind PostgreSQL's ldap method and Valkey's ldap module
+    send, and the "Who am I?" the module probes its servers with. The DN is
     cap=<capability>,uid=<user> and the password is the token."""
 
     def handle(self):
         self.request.settimeout(BODY_TIMEOUT)
         stream = self.request.makefile("rb")
+        while self._answer(stream):
+            pass
+
+    def _checked(self, check, user, password):
+        try:
+            return check(user.decode("utf-8"), password.decode("ascii"))
+        except Exception:
+            return False
+
+    def _answer(self, stream):
         try:
             head = stream.read(2)
             if len(head) != 2 or head[0] != 0x30:
@@ -527,6 +550,10 @@ class _LdapBind(socketserver.BaseRequestHandler):
             tag, message, _ = _ber_read(head + raw + stream.read(length), 0)
             tag, message_id, pos = _ber_read(message, 0)
             tag, bind, _ = _ber_read(message, pos)
+            if tag == 0x77:
+                self.request.sendall(_ber(0x30, _ber(0x02, message_id) + _ber(
+                    0x78, _ber(0x0A, b"\x00") + _ber(0x04, b"") + _ber(0x04, b""))))
+                return True
             if tag != 0x60:
                 return
             _, _, pos = _ber_read(bind, 0)
@@ -535,18 +562,23 @@ class _LdapBind(socketserver.BaseRequestHandler):
             match = re.fullmatch(rb"cap=([0-9a-f]{64}),uid=(.+)", dn, re.S)
             allowed = False
             if tag == 0x80 and match:
-                username = match.group(2).decode("utf-8")
-                payload = {"username": username, "token": password.decode("ascii")}
-                if "\x00" not in username and len(username) <= 256 and len(password) <= 65536:
-                    from ministack.app import AUTH  # the same switch the HTTP broker is called with
-                    allowed = _decision(match.group(1), payload, AUTH)
+                check = _checks.get(match.group(1))
+                if check:
+                    allowed = self._checked(check, match.group(2), password)
+                else:
+                    username = match.group(2).decode("utf-8")
+                    payload = {"username": username, "token": password.decode("ascii")}
+                    if "\x00" not in username and len(username) <= 256 and len(password) <= 65536:
+                        from ministack.app import AUTH  # the same switch the HTTP broker is called with
+                        allowed = _decision(match.group(1), payload, AUTH)
         except Exception:
             return
         result = _ber(0x0A, b"\x00" if allowed else b"\x31") + _ber(0x04, b"") + _ber(0x04, b"")
         try:
             self.request.sendall(_ber(0x30, _ber(0x02, message_id) + _ber(0x61, result)))
         except OSError:
-            pass
+            return
+        return True
 
 
 _ldap_server = None
