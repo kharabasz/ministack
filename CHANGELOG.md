@@ -78,6 +78,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 - **S3 — Object Lock and lifecycle reads** — `GetBucketVersioning` on a bucket with Object Lock returns `MfaDelete`, `ObjectLockConfigurationNotFoundError` names the bucket in `BucketName`, and `GetBucketLifecycleConfiguration` lists `Expiration` before `NoncurrentVersionTransition`. Contributed by @hiddengearz. Reported by @ankitaabad.
 - **SNS — FIFO notifications** — an SQS subscriber of a FIFO topic now gets the `SequenceNumber` after `MessageId` and no signature fields, as on AWS. Reported by @milind-nair.
 - **WAFv2 — IP set checks** — `UpdateIPSet` and `DeleteIPSet` now answer `WAFOptimisticLockException` for a stale `LockToken`, and an invalid `Description` or an address of the other IP version is refused. Contributed by @hiddengearz.
+- **ElastiCache — IAM tokens on serverless Valkey caches** — with `AUTH=true` an IAM user logged in with any password. A Valkey 8 or 9 cache created with a user group now answers `WRONGPASS` to a token for another user or cache, one signed more than 15 minutes ago or altered, and a string that isn't a token. It runs the `valkey/valkey-bundle` image in that mode. `elasticache:Connect` and `X-Amz-Expires` are not evaluated, and a group attached to an existing cache is covered only once its container is recreated. Contributed by @kharabasz.
 
 ## [1.6.4] — 2026-12-22
 
