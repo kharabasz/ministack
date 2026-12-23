@@ -13,6 +13,8 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 - **ElastiCache — IAM tokens on serverless Valkey caches** — with `AUTH=true` an IAM user logged in with any password. A Valkey 8 or 9 cache created with a user group now answers `WRONGPASS` to a token for another user or cache, one signed more than 15 minutes ago or altered, and a string that isn't a token. It runs the `valkey/valkey-bundle` image in that mode. `elasticache:Connect` and `X-Amz-Expires` are not evaluated, and a group attached to an existing cache is covered only once its container is recreated. Contributed by @kharabasz.
 ### Fixed
 - **ELBv2 — WebSocket upgrades through an Application Load Balancer** — an upgrade got an empty 403 and never reached the listener's rules. It is now forwarded to the target like any other request, over TLS for an HTTPS target group, and frames go both ways. Contributed by @kharabasz.
+### Fixed
+- **ECS — FireLens log routing** — in an `awsvpc` task, the output of a container with `logDriver` `awsfirelens` never reached the `fluentbit` log router. The router now starts first, with a generated configuration that sends each such container to the output in its `options` and `secretOptions`, and records carry the task metadata. Contributed by @kharabasz.
 
 ## [1.6.4] — 2026-12-22
 
