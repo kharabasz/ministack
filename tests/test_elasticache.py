@@ -1972,10 +1972,26 @@ def _tls_session(endpoint, ca_file, *commands):
         with ctx.wrap_socket(raw, server_hostname=endpoint["Address"]) as conn:
             for parts in commands:
                 conn.sendall(f"*{len(parts)}\r\n".encode()
-                             + b"".join(f"${len(p)}\r\n{p}\r\n".encode() for p in parts))
+                             + b"".join(f"${len(p.encode())}\r\n{p}\r\n".encode() for p in parts))
                 time.sleep(0.2)
                 replies.append(conn.recv(65536))
     return replies
+
+
+def _iam_token(ec, cache_name, user, age=0):
+    """The IAM token an ElastiCache client presents: a presigned connect for ``user``, signed ``age`` seconds ago."""
+    import datetime
+    from unittest import mock
+
+    from botocore import auth
+    from botocore.awsrequest import AWSRequest
+
+    request = AWSRequest(method="GET", url=f"https://{cache_name}/?Action=connect&User={user}&ResourceType=ServerlessCache")
+    credentials = ec._request_signer._credentials.get_frozen_credentials()
+    signed_at = auth.get_current_datetime() - datetime.timedelta(seconds=age)
+    with mock.patch.object(auth, "get_current_datetime", return_value=signed_at):
+        auth.SigV4QueryAuth(credentials, "elasticache", ec.meta.region_name, expires=900).add_auth(request)
+    return request.url.removeprefix("https://")
 
 
 def _docker_reachable():
@@ -1984,6 +2000,39 @@ def _docker_reachable():
         return docker.from_env().ping()
     except Exception:
         return False
+
+
+@pytest.mark.auth_contract
+@pytest.mark.skipif(not _docker_reachable(), reason="needs Docker for the serverless cache container")
+def test_serverless_cache_iam_user_needs_its_own_token(ec, tmp_path, auth_enabled):
+    """With AUTH=true an iam user logs in with its own current token only (real AWS, us-east-2: the other
+    passwords here get the engine's WRONGPASS); with AUTH=false any password is accepted."""
+    uid = _uid()
+    me, other, group, name = f"u-me-{uid}", f"u-other-{uid}", f"g-{uid}", f"sls-iam-{uid}"
+    for user in (me, other):
+        ec.create_user(UserId=user, UserName=user, Engine="valkey", AccessString="on ~* +@all",
+                       AuthenticationMode={"Type": "iam"})
+    ec.create_user_group(UserGroupId=group, Engine="valkey", UserIds=[me])
+    ec.create_serverless_cache(ServerlessCacheName=name, Engine="valkey", UserGroupId=group)
+    try:
+        cache = _wait_serverless(ec, name)
+        assert cache["Status"] == "available"
+        ep, ca = cache["Endpoint"], _serverless_ca_file(tmp_path)
+        wrongpass = b"-WRONGPASS invalid username-password pair or user is disabled.\r\n"
+        refused = wrongpass if auth_enabled else b"+OK\r\n"
+        own = _iam_token(ec, name, me)
+        assert _tls_session(ep, ca, ("AUTH", me, own), ("PING",)) == [b"+OK\r\n", b"+PONG\r\n"]
+        assert _tls_session(ep, ca, ("HELLO", "3", "AUTH", me, own))[0].startswith(b"%7\r\n")
+        for password in (_iam_token(ec, name, other), _iam_token(ec, name + "-x", me), _iam_token(ec, name, me, age=1200),
+                         own[:-1] + ("0" if own[-1] != "0" else "1"), "not-a-token-at-all", "nicht-gültig"):
+            assert _tls_session(ep, ca, ("AUTH", me, password)) == [refused]
+            assert _tls_session(ep, ca, ("AUTH", me, own)) == [b"+OK\r\n"]
+        assert _tls_session(ep, ca, ("AUTH", other, _iam_token(ec, name, other))) == [wrongpass]
+    finally:
+        ec.delete_serverless_cache(ServerlessCacheName=name)
+        ec.delete_user_group(UserGroupId=group)
+        for user in (me, other):
+            ec.delete_user(UserId=user)
 
 
 @pytest.mark.skipif(not _docker_reachable(), reason="needs Docker for the serverless cache container")
@@ -2011,7 +2060,7 @@ def test_serverless_cache_user_group_enforces_acl(ec, tmp_path):
         assert _tls_session(ep, ca, ("AUTH", "default", pw), ("AUTH", pw)) == [wrongpass, wrongpass]
         assert _tls_session(ep, ca, ("AUTH", pw_user, pw), ("ACL", "WHOAMI"), ("SET", "k", "v")) == [
             b"+OK\r\n", f"${len(pw_user)}\r\n{pw_user}\r\n".encode(), b"+OK\r\n"]
-        assert _tls_session(ep, ca, ("AUTH", iam_user, f"{name}/?Action=connect&User={iam_user}"), ("PING",)) == [
+        assert _tls_session(ep, ca, ("AUTH", iam_user, _iam_token(ec, name, iam_user)), ("PING",)) == [
             b"+OK\r\n", b"+PONG\r\n"]
         ro = _tls_session(ep, ca, ("AUTH", ro_user, pw), ("GET", "app:1"), ("SET", "app:1", "x"))
         assert ro[:2] == [b"+OK\r\n", b"$-1\r\n"] and ro[2].startswith(b"-NOPERM")
@@ -2174,7 +2223,7 @@ def test_serverless_cache_user_pubsub_channels(ec, tmp_path, engine, major):
             return reply == valkey_nochan
 
         def auth(user):
-            return ("AUTH", user, f"{name}/?Action=connect&User={user}")
+            return ("AUTH", user, _iam_token(ec, name, user))
 
         def subscribe_and_publish(user, channel):
             ctx = ssl.create_default_context(cafile=ca)
@@ -2249,7 +2298,7 @@ def test_serverless_cache_default_user_pubsub_channels(ec, tmp_path, engine, maj
         reader = users["on ~* +@all"]
         for access, other in users.items():
             channels = _AWS_ACL_CHANNELS_WITH_DEFAULT[access]
-            reply = _tls_session(ep, ca, ("AUTH", reader, f"{name}/?Action=connect&User={reader}"),
+            reply = _tls_session(ep, ca, ("AUTH", reader, _iam_token(ec, name, reader)),
                                  ("ACL", "GETUSER", other))[1]
             assert f"$8\r\nchannels\r\n${len(channels)}\r\n{channels}\r\n$9\r\nselectors\r\n".encode() in reply, access
     finally:

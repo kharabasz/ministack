@@ -40,7 +40,7 @@ import os
 import re
 import tarfile
 import time
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, parse_qsl
 from xml.sax.saxutils import escape as xml_escape
 
 from ministack.core import container_reaper
@@ -2600,7 +2600,41 @@ def _finish_serverless_acl(container, name, acl):
         raise RuntimeError(f"{name}: ACL LOAD answered {result.output[:200]!r}")
 
 
-def _spawn_serverless_container(name, engine, full_version, host_port, labels, wait=True, acl=_OPEN_DEFAULT_ACL):
+_LDAP_MODULE = "/usr/lib/valkey/libvalkey_ldap.so"
+
+
+def _checks_iam_tokens(record):
+    """With AUTH=true a Valkey 8 or later cache with a user group asks MiniStack to check IAM tokens,
+    through the ldap module of the valkey-bundle image, which has no Valkey 7."""
+    from ministack.app import AUTH
+
+    return (AUTH and record["Engine"] == "valkey" and not record["FullEngineVersion"].startswith("7.")
+            and bool(record.get("UserGroupId")))
+
+
+def _iam_token_ok(record, account_id, region, user, token):
+    """Whether ``token`` is a current presigned ``connect`` for iam user ``user`` on this cache."""
+    from ministack.core import sigv4
+    from ministack.core.iam_evaluator import CredentialResolutionError, resolve_credential
+
+    group = _user_groups.get_scoped(account_id, region, record.get("UserGroupId") or "") or {}
+    users = [_users.get_scoped(account_id, region, uid) or {} for uid in group.get("UserIds", [])]
+    if not any(u.get("UserName") == user and u.get("Authentication", {}).get("Type") == "iam" for u in users):
+        return False
+    host, _, query = token.partition("/?")
+    params = dict(parse_qsl(query, keep_blank_values=True))
+    signature = sigv4.parse_query_signature(params)
+    if (isinstance(signature, tuple) or sigv4.request_time_failure(signature)
+            or (host, params.get("Action"), params.get("User")) != (record["ServerlessCacheName"], "connect", user)
+            or (signature.region, signature.service) != (region, "elasticache")):
+        return False
+    credential = resolve_credential(signature.access_key_id, account_id, params.get("X-Amz-Security-Token", ""))
+    return not isinstance(credential, CredentialResolutionError) and sigv4.header_signature_failure(
+        signature, credential.secret_access_key, "GET", "/", params, {"host": host}, b"", presigned=True) is None
+
+
+def _spawn_serverless_container(name, engine, full_version, host_port, labels, wait=True, acl=_OPEN_DEFAULT_ACL,
+                                iam_check=None):
     """Start a TLS-only Valkey/Redis container and return ``(address, port, id)``.
 
     Raises on any failure, after removing what it started: a serverless cache
@@ -2629,6 +2663,20 @@ def _spawn_serverless_container(name, engine, full_version, host_port, labels, w
     )
     if DOCKER_NETWORK:
         run_kwargs["network"] = DOCKER_NETWORK
+    if iam_check:
+        from ministack.core import rds_iam
+        from ministack.services.rds import _get_ministack_network, _iam_broker_host
+
+        run_kwargs["image"] = image.replace("valkey/valkey:", "valkey/valkey-bundle:").removesuffix("-alpine")
+        run_kwargs["command"] += [
+            "--loadmodule", _LDAP_MODULE,
+            "--ldap.servers", f"ldap://{_iam_broker_host()}:{rds_iam.ldap_port()}",
+            "--ldap.bind_dn_prefix", f"cap={rds_iam.issue_check_capability(name, iam_check)},uid=",
+        ]
+        run_kwargs["extra_hosts"] = {"host.docker.internal": "host-gateway"}
+        network = _get_ministack_network(docker_client)
+        if network and network != "host":
+            run_kwargs["network"] = network
     container, host_port = container_reaper.run_on_free_port(
         docker_client, lambda kwargs: docker_client.containers.run(**kwargs), run_kwargs, _next_host_port)
     try:
@@ -2661,9 +2709,9 @@ def _spawn_serverless_container(name, engine, full_version, host_port, labels, w
     return address, port, container.id
 
 
-def _acl_setuser(user, deny=()):
+def _acl_setuser(user, deny=(), iam_checked=False):
     """ACL SETUSER for an ElastiCache user: its access string, then its passwords (stored hashed).
-    An iam user's token is not checked, as with AUTH=false elsewhere."""
+    An iam user has no password when the engine has its token checked; otherwise any is accepted."""
     tokens = _acl_split(user.get("AccessString", ""))  # as stored: NBSP stays inside a pattern
     # A string without channel rules gets all channels (real AWS, us-west-2: "on ~* +@all" is
     # "user app on ... ~* &* +@all" on the engine); reset alone would leave none. A string with a
@@ -2684,7 +2732,7 @@ def _acl_setuser(user, deny=()):
     rules += deny
     if user.get("Authentication", {}).get("Type") == "password" and user.get("_PasswordHashes"):
         rules += [f"#{h}" for h in user["_PasswordHashes"]]
-    else:
+    elif not (iam_checked and user.get("Authentication", {}).get("Type") == "iam"):
         rules.append("nopass")
     return ["ACL", "SETUSER", user.get("UserName") or user["UserId"], *rules]
 
@@ -2702,7 +2750,7 @@ def _engine_user_name_ok(user):
     return bool(re.fullmatch(r"[^\s\x00-\x1f\x7f]+", user.get("UserName") or user.get("UserId") or ""))
 
 
-def _user_group_acl_commands(account_id, region, group_ids, deny=()):
+def _user_group_acl_commands(account_id, region, group_ids, deny=(), iam_checked=False):
     """The engine ACL for a cache with user groups: the groups' users, then `default` last. Groups
     without a user named default turn it off (AWS RBAC docs: attaching a Valkey user group disables it)."""
     if not any(group_ids or []):
@@ -2716,7 +2764,7 @@ def _user_group_acl_commands(account_id, region, group_ids, deny=()):
                            u.get("UserId"))
     users = [u for u in users if _engine_user_name_ok(u)]
     default = next((u for u in users if u.get("UserName") == "default"), None)
-    commands = [_acl_setuser(u, deny) for u in users if u.get("UserName") != "default"]
+    commands = [_acl_setuser(u, deny, iam_checked) for u in users if u.get("UserName") != "default"]
     commands.append(_acl_setuser(default, deny) if default else ["ACL", "SETUSER", "default", "reset", "&*"])
     return commands
 
@@ -2727,14 +2775,14 @@ _ACL_DENY = ("-acl|setuser", "-acl|deluser", "-acl|load", "-acl|save", "-config"
 _ACL_DENY_V6 = ("-acl", "-config")
 
 
-def _engine_acl(rg, account_id, region):
+def _engine_acl(rg, account_id, region, iam_checked=False):
     """The ACL file of a replication group's engines: the groups' users only, or, with no group
     attached, `default` open or with the AUTH tokens. None for Redis below 6, which has no ACL."""
     major = (rg.get("EngineVersion") or "7").split(".")[0]
     if rg.get("Engine") == "redis" and major.isdigit() and int(major) < 6:
         return None
     deny = _ACL_DENY_V6 if rg.get("Engine") == "redis" and major.isdigit() and int(major) < 7 else _ACL_DENY
-    commands = _user_group_acl_commands(account_id, region, rg.get("UserGroupIds"), deny)
+    commands = _user_group_acl_commands(account_id, region, rg.get("UserGroupIds"), deny, iam_checked)
     if not commands:
         tokens = [] if rg.get("_auth_optional") else rg.get("_auth_tokens") or []
         commands = [["ACL", "SETUSER", "default", "reset", "on", "~*", "&*", "+@all",
@@ -2811,6 +2859,7 @@ def _start_serverless_container(record, account_id, region, wait=True):
     """Start ``record``'s container and publish its endpoint, unless the cache
     was deleted meanwhile — then the container is removed instead."""
     name = record["ServerlessCacheName"]
+    record["_iam_checked"] = _checks_iam_tokens(record)
     acl = _serverless_acl(record, account_id, region)
     address, port, cid = _spawn_serverless_container(
         name=_serverless_container_name(account_id, region, name),
@@ -2825,6 +2874,8 @@ def _start_serverless_container(record, account_id, region, wait=True):
         },
         wait=wait,
         **({"acl": acl} if acl != _OPEN_DEFAULT_ACL else {}),
+        **({"iam_check": lambda user, token: _iam_token_ok(record, account_id, region, user, token)}
+           if record["_iam_checked"] else {}),
     )
     with resource_lock("elasticache-serverless", f"{account_id}/{region}/{name}"):
         orphaned = _serverless_caches.get_scoped(account_id, region, name) is not record
@@ -2845,7 +2896,8 @@ def _serverless_acl(record, account_id, region):
     if not record.get("UserGroupId"):
         return _OPEN_DEFAULT_ACL
     return _engine_acl({"Engine": record["Engine"], "EngineVersion": record.get("FullEngineVersion") or "7",
-                        "UserGroupIds": [record["UserGroupId"]]}, account_id, region) or _OPEN_DEFAULT_ACL
+                        "UserGroupIds": [record["UserGroupId"]]}, account_id, region,
+                       record.get("_iam_checked", False)) or _OPEN_DEFAULT_ACL
 
 
 def _apply_serverless_acl(record, account_id, region):
