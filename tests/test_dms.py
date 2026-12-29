@@ -126,7 +126,10 @@ def replication_instance(dms, ec2, network):
         "Tags": [{"Key": "Name", "Value": "example"}]}
     created = dms.create_replication_instance(**params)["ReplicationInstance"]
     yield params, created
-    dms.delete_replication_instance(ReplicationInstanceArn=created["ReplicationInstanceArn"])
+    try:
+        dms.delete_replication_instance(ReplicationInstanceArn=created["ReplicationInstanceArn"])
+    except dms.exceptions.ResourceNotFoundFault:
+        pass
     ec2.delete_security_group(GroupId=group)
 
 
@@ -297,6 +300,115 @@ def test_dms_replication_task_lifecycle(dms, replication_task, endpoints):
     assert _error(exc) == ("ResourceNotFoundFault", "No Tasks found matching provided filters")
 
 
+def _task(dms, arn):
+    return dms.describe_replication_tasks(Filters=_filter("replication-task-arn", arn))["ReplicationTasks"][0]
+
+
+def test_dms_change_task_start_stop_resume(dms, replication_task):
+    _, created = replication_task
+    arn = created["ReplicationTaskArn"]
+    assert dms.describe_table_statistics(ReplicationTaskArn=arn)["TableStatistics"] == []
+    _refused(dms.stop_replication_task, "InvalidResourceStateFault",
+             f"Replication Task: {arn} is currently not running.", ReplicationTaskArn=arn)
+
+    started = dms.start_replication_task(
+        ReplicationTaskArn=arn, StartReplicationTaskType="start-replication",
+        CdcStartPosition="0/401B338")["ReplicationTask"]
+    assert (started["Status"], started["CdcStartPosition"]) == ("starting", "0/401B338")
+    assert "ReplicationTaskStats" not in started
+    dms.get_waiter("replication_task_running").wait(Filters=_filter("replication-task-arn", arn))
+    task = _task(dms, arn)
+    assert task["ReplicationTaskStats"]["TablesLoaded"] == 1
+    assert "FullLoadStartDate" not in task["ReplicationTaskStats"]
+    _refused(dms.start_replication_task, "InvalidResourceStateFault",
+             "Task cannot be started, please wait for the task to be stopped",
+             ReplicationTaskArn=arn, StartReplicationTaskType="resume-processing")
+
+    table = dms.describe_table_statistics(ReplicationTaskArn=arn)["TableStatistics"][0]
+    assert (table["TableName"], table["TableState"]) == ("orders", "Table completed")
+
+    stopping = dms.stop_replication_task(ReplicationTaskArn=arn)["ReplicationTask"]
+    assert stopping["Status"] == "stopping"
+    assert "ReplicationTaskStats" not in stopping
+    dms.get_waiter("replication_task_stopped").wait(Filters=_filter("replication-task-arn", arn))
+    task = _task(dms, arn)
+    assert task["StopReason"] == "Stop Reason NORMAL"
+    stats = task["ReplicationTaskStats"]
+    assert stats["StopDate"]
+
+    resumed = dms.start_replication_task(
+        ReplicationTaskArn=arn, StartReplicationTaskType="resume-processing")["ReplicationTask"]
+    assert (resumed["Status"], resumed["CdcStartPosition"]) == ("starting", "0/401B338")
+    task = _task(dms, arn)
+    assert task["Status"] == "running"
+    assert "StopReason" not in task
+    for field in ("FreshStartDate", "StopDate"):
+        assert task["ReplicationTaskStats"][field] == stats[field]
+
+    dms.stop_replication_task(ReplicationTaskArn=arn)
+    modified = dms.modify_replication_task(
+        ReplicationTaskArn=arn, TableMappings=_mappings("customers"))["ReplicationTask"]
+    assert "ReplicationTaskStats" not in modified
+    deleted = dms.delete_replication_task(ReplicationTaskArn=arn)["ReplicationTask"]
+    assert (deleted["Status"], deleted["StopReason"]) == ("deleting", "Stop Reason NORMAL")
+    assert "ReplicationTaskStats" not in deleted
+
+
+def test_dms_full_load_task_finishes(dms, replication_task):
+    params, _ = replication_task
+    arn = dms.create_replication_task(**{
+        **params, "ReplicationTaskIdentifier": f"{params['ReplicationTaskIdentifier']}-load",
+        "MigrationType": "full-load"})["ReplicationTask"]["ReplicationTaskArn"]
+    try:
+        dms.start_replication_task(ReplicationTaskArn=arn, StartReplicationTaskType="start-replication")
+        assert _task(dms, arn)["Status"] == "running"
+        task = _task(dms, arn)
+        assert (task["Status"], task["StopReason"]) == ("stopped", "Stop Reason FULL_LOAD_ONLY_FINISHED")
+        assert task["ReplicationTaskStats"]["FullLoadProgressPercent"] == 100
+        assert task["ReplicationTaskStats"]["FullLoadStartDate"]
+        table = dms.describe_table_statistics(ReplicationTaskArn=arn)["TableStatistics"][0]
+        assert (table["SchemaName"], table["TableName"], table["TableState"]) == (
+            "public", "orders", "Table completed")
+    finally:
+        dms.delete_replication_task(ReplicationTaskArn=arn)
+
+
+def test_dms_describe_tasks_without_settings(dms, replication_task):
+    _, created = replication_task
+    task = dms.describe_replication_tasks(
+        Filters=_filter("replication-task-arn", created["ReplicationTaskArn"]),
+        WithoutSettings=True)["ReplicationTasks"][0]
+    assert task["Status"] == "ready"
+    assert not {"ReplicationTaskSettings", "TableMappings"} & set(task)
+
+
+def test_dms_new_task_tests_its_connections(dms, replication_task):
+    params, _ = replication_task
+    connections = dms.describe_connections(
+        Filters=_filter("endpoint-arn", params["SourceEndpointArn"]))["Connections"]
+    assert [connection["Status"] for connection in connections] == ["successful"]
+
+
+def test_dms_connections(dms, replication_instance, endpoints):
+    _, instance = replication_instance
+    _, source, target = endpoints
+    pair = {"ReplicationInstanceArn": instance["ReplicationInstanceArn"], "EndpointArn": source["EndpointArn"]}
+    filters = (_filter("replication-instance-arn", pair["ReplicationInstanceArn"])
+               + _filter("endpoint-arn", pair["EndpointArn"]))
+    expected = {**pair, "EndpointIdentifier": source["EndpointIdentifier"],
+                "ReplicationInstanceIdentifier": instance["ReplicationInstanceIdentifier"]}
+    dms.test_connection(**{**pair, "EndpointArn": target["EndpointArn"]})
+    assert dms.test_connection(**pair)["Connection"] == {**expected, "Status": "testing"}
+    assert dms.describe_connections(Filters=filters)["Connections"] == [{**expected, "Status": "successful"}]
+    missing = source["EndpointArn"].rsplit(":", 1)[0] + ":MISSING"
+    _refused(dms.test_connection, "ResourceNotFoundFault",
+             f"The specified endpoint: {missing} does not exist", **{**pair, "EndpointArn": missing})
+    _refused(dms.test_connection, "ResourceNotFoundFault", "Can't find replication instance.",
+             **{**pair, "ReplicationInstanceArn": pair["ReplicationInstanceArn"] + "X"})
+    dms.delete_replication_instance(ReplicationInstanceArn=pair["ReplicationInstanceArn"])
+    assert dms.describe_connections(Filters=filters)["Connections"] == []
+
+
 def _refused(operation, code, message, **params):
     with pytest.raises(ClientError) as exc:
         operation(**params)
@@ -420,6 +532,13 @@ def test_dms_missing_resources(dms):
          f"Could not find a ReplicationEndpoint matching the resource name: {endpoint}"),
         (dms.modify_replication_task, {"ReplicationTaskArn": task},
          f"Replication Task does not exist for Arn : {task}"),
+        (dms.describe_replication_tasks, {"Filters": _filter("replication-task-arn", task)},
+         "No tasks found using provided filter."),
+        (dms.start_replication_task,
+         {"ReplicationTaskArn": task, "StartReplicationTaskType": "start-replication"},
+         f"Replication Task does not exist for Arn : {task}"),
+        (dms.stop_replication_task, {"ReplicationTaskArn": task}, f"Replication Task ARN:{task} does not exist"),
+        (dms.describe_table_statistics, {"ReplicationTaskArn": task}, f"Replication task (ARN) '{task}' not found"),
         (dms.delete_replication_task, {"ReplicationTaskArn": task}, f"Replication Task for {task} not found."),
         (dms.list_tags_for_resource, {"ResourceArn": task},
          f"Could not find a ReplicationTask matching the resource name: {task}"),

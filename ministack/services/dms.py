@@ -2,8 +2,9 @@
 AWS Database Migration Service, control plane only (#2969).
 
 Create, describe, modify and delete for replication subnet groups, replication instances,
-endpoints and replication tasks, and ListTagsForResource, AddTagsToResource and
-RemoveTagsFromResource on their ARNs. No data is replicated, so a task can't be started.
+endpoints and replication tasks, start and stop for tasks, connection tests, table statistics,
+and ListTagsForResource, AddTagsToResource and RemoveTagsFromResource on their ARNs. A started
+task changes state, but no data is replicated.
 Shapes follow us-east-2 captures (2026-12-11, 2026-12-22 and 2026-12-29).
 """
 
@@ -32,6 +33,7 @@ _subnet_groups = AccountRegionScopedDict()
 _instances = AccountRegionScopedDict()
 _endpoints = AccountRegionScopedDict()
 _tasks = AccountRegionScopedDict()
+_connections = AccountRegionScopedDict()
 _tags = AccountRegionScopedDict()
 
 _STATE = {
@@ -39,6 +41,7 @@ _STATE = {
     "instances": _instances,
     "endpoints": _endpoints,
     "tasks": _tasks,
+    "connections": _connections,
     "tags": _tags,
 }
 
@@ -46,6 +49,19 @@ _TAGGED_TYPES = {
     "rep": "ReplicationInstance",
     "endpoint": "ReplicationEndpoint",
     "task": "ReplicationTask",
+}
+
+_TABLE_STATISTICS = {
+    **dict.fromkeys((
+        "AppliedDdls", "AppliedDeletes", "AppliedInserts", "AppliedUpdates", "Ddls", "Deletes",
+        "FullLoadCondtnlChkFailedRows", "FullLoadErrorRows", "FullLoadRows", "Inserts",
+        "ResyncProgress", "ResyncRowsAttempted", "ResyncRowsFailed", "ResyncRowsSucceeded",
+        "Updates", "ValidationFailedRecords", "ValidationPendingRecords",
+        "ValidationSuspendedRecords"), 0),
+    "FullLoadReloaded": False,
+    "ResyncState": "Not enabled",
+    "TableState": "Table completed",
+    "ValidationState": "Not enabled",
 }
 
 _CONNECTION_FIELDS = ("DatabaseName", "Port", "ServerName", "Username")
@@ -290,6 +306,8 @@ def _delete_replication_instance(data):
                       f"Replication Instance '{instance['ReplicationInstanceIdentifier']}' "
                       "has one or more replication tasks.")
     del _instances[arn]
+    for key in [key for key, item in _connections.items() if item["ReplicationInstanceArn"] == arn]:
+        del _connections[key]
     _tags.pop(_tag_key(arn), None)
     return _json({"ReplicationInstance": {**instance, "ReplicationInstanceStatus": "deleting"}})
 
@@ -365,6 +383,35 @@ def _delete_endpoint(data):
     return _json({"Endpoint": {**endpoint, "Status": "deleting"}})
 
 
+def _connect(instance_arn, endpoint_arn):
+    connection = {
+        "EndpointArn": endpoint_arn,
+        "EndpointIdentifier": _endpoints[endpoint_arn]["EndpointIdentifier"],
+        "ReplicationInstanceArn": instance_arn,
+        "ReplicationInstanceIdentifier": _instances[instance_arn]["ReplicationInstanceIdentifier"],
+        "Status": "successful",
+    }
+    _connections[f"{instance_arn} {endpoint_arn}"] = connection
+    return connection
+
+
+def _test_connection(data):
+    endpoint_arn = data.get("EndpointArn")
+    if endpoint_arn not in _endpoints:
+        return _error("ResourceNotFoundFault", f"The specified endpoint: {endpoint_arn} does not exist")
+    if data.get("ReplicationInstanceArn") not in _instances:
+        return _error("ResourceNotFoundFault", "Can't find replication instance.")
+    connection = _connect(data["ReplicationInstanceArn"], endpoint_arn)
+    return _json({"Connection": {**connection, "Status": "testing"}})
+
+
+def _describe_connections(data):
+    connections, err = _filtered(_connections, data, {
+        "endpoint-arn": ["EndpointArn"],
+        "replication-instance-arn": ["ReplicationInstanceArn"]})
+    return err or _json({"Connections": connections})
+
+
 def _create_replication_task(data):
     identifier = data.get("ReplicationTaskIdentifier", "").lower()
     if _has_identifier(_tasks, "ReplicationTaskIdentifier", identifier):
@@ -386,6 +433,8 @@ def _create_replication_task(data):
         "ReplicationTaskIdentifier": identifier,
         "Status": "ready",
     }
+    for endpoint_arn in (data["SourceEndpointArn"], data["TargetEndpointArn"]):
+        _connect(instance_arn, endpoint_arn)
     _tags[_tag_key(arn)] = list(data.get("Tags") or [])
     return _json({"ReplicationTask": {**_tasks[arn], "Status": "creating"}})
 
@@ -393,14 +442,102 @@ def _create_replication_task(data):
 def _describe_replication_tasks(data):
     tasks, err = _filtered(_tasks, data, {
         "replication-task-id": ["ReplicationTaskIdentifier"],
+        "replication-task-arn": ["ReplicationTaskArn"],
         "endpoint-arn": ["SourceEndpointArn", "TargetEndpointArn"]})
     if err:
         return err
     if data.get("Filters") and not tasks:
         if any(f.get("Name") == "endpoint-arn" for f in data["Filters"]):
             return _error("ResourceNotFoundFault", "No Replication Tasks found using filtered Endpoints.")
+        if any(f.get("Name") == "replication-task-arn" for f in data["Filters"]):
+            return _error("ResourceNotFoundFault", "No tasks found using provided filter.")
         return _error("ResourceNotFoundFault", "No Tasks found matching provided filters")
-    return _json({"ReplicationTasks": tasks})
+    hidden = ("ReplicationTaskSettings", "TableMappings") if data.get("WithoutSettings") else ()
+    response = _json({"ReplicationTasks": [
+        {key: value for key, value in task.items() if key not in hidden} for task in tasks]})
+    for task in tasks:
+        if task["Status"] == "running" and task["MigrationType"] == "full-load":
+            _stop_task(task, "Stop Reason FULL_LOAD_ONLY_FINISHED")
+    return response
+
+
+def _without_stats(task):
+    return {key: value for key, value in task.items() if key != "ReplicationTaskStats"}
+
+
+def _selected_tables(task):
+    rules = json.loads(task["TableMappings"]).get("rules", [])
+    return [rule["object-locator"] for rule in rules
+            if rule.get("rule-type") == "selection" and rule.get("rule-action") == "explicit"
+            and {"schema-name", "table-name"} <= set(rule.get("object-locator", {}))]
+
+
+def _start_replication_task(data):
+    arn = data.get("ReplicationTaskArn", "")
+    task = _tasks.get(arn)
+    if task is None:
+        return _error("ResourceNotFoundFault", f"Replication Task does not exist for Arn : {arn}")
+    if task["Status"] == "running":
+        return _error("InvalidResourceStateFault",
+                      "Task cannot be started, please wait for the task to be stopped")
+    tables = _selected_tables(task)
+    now = int(time.time())
+    if "CdcStartPosition" in data:
+        task["CdcStartPosition"] = data["CdcStartPosition"]
+    task.pop("StopReason", None)
+    task["ReplicationTaskStartDate"] = now
+    answer = _without_stats(task)
+    previous = task.get("ReplicationTaskStats", {})
+    task["Status"] = "running"
+    task["ReplicationTaskStats"] = {
+        "FreshStartDate": now,
+        **previous,
+        "ElapsedTimeMillis": 0,
+        "FullLoadProgressPercent": 100,
+        "StartDate": now,
+        "TablesErrored": 0,
+        "TablesLoaded": len(tables),
+        "TablesLoading": 0,
+        "TablesQueued": 0,
+    }
+    if task["MigrationType"] == "full-load":
+        task["ReplicationTaskStats"].update(FullLoadStartDate=now, FullLoadFinishDate=now)
+    return _json({"ReplicationTask": {**answer, "Status": "starting"}})
+
+
+def _stop_task(task, reason):
+    task["Status"] = "stopped"
+    task["StopReason"] = reason
+    task["ReplicationTaskStats"]["StopDate"] = int(time.time())
+
+
+def _stop_replication_task(data):
+    arn = data.get("ReplicationTaskArn", "")
+    task = _tasks.get(arn)
+    if task is None:
+        return _error("ResourceNotFoundFault", f"Replication Task ARN:{arn} does not exist")
+    if task["Status"] != "running":
+        return _error("InvalidResourceStateFault", f"Replication Task: {arn} is currently not running.")
+    answer = _without_stats(task)
+    _stop_task(task, "Stop Reason NORMAL")
+    return _json({"ReplicationTask": {**answer, "Status": "stopping"}})
+
+
+def _describe_table_statistics(data):
+    arn = data.get("ReplicationTaskArn", "")
+    task = _tasks.get(arn)
+    if task is None:
+        return _error("ResourceNotFoundFault", f"Replication task (ARN) '{arn}' not found")
+    stats = task.get("ReplicationTaskStats")
+    tables = _selected_tables(task) if stats else []
+    return _json({"ReplicationTaskArn": arn, "TableStatistics": [{
+        **_TABLE_STATISTICS,
+        "SchemaName": table["schema-name"],
+        "TableName": table["table-name"],
+        "FullLoadStartTime": stats["FreshStartDate"],
+        "FullLoadEndTime": stats["FreshStartDate"],
+        "LastUpdateTime": stats["StartDate"],
+    } for table in tables]})
 
 
 def _modify_replication_task(data):
@@ -409,7 +546,7 @@ def _modify_replication_task(data):
     if task is None:
         return _error("ResourceNotFoundFault", f"Replication Task does not exist for Arn : {arn}")
     task.update(_fields(data, "ReplicationTaskIdentifier"))
-    return _json({"ReplicationTask": {**task, "Status": "modifying"}})
+    return _json({"ReplicationTask": {**_without_stats(task), "Status": "modifying"}})
 
 
 def _delete_replication_task(data):
@@ -418,7 +555,7 @@ def _delete_replication_task(data):
     if task is None:
         return _error("ResourceNotFoundFault", f"Replication Task for {arn} not found.")
     _tags.pop(_tag_key(arn), None)
-    return _json({"ReplicationTask": {**task, "Status": "deleting"}})
+    return _json({"ReplicationTask": {**_without_stats(task), "Status": "deleting"}})
 
 
 def _tagged_resource(data):
@@ -484,6 +621,11 @@ _HANDLERS = {
     "DescribeReplicationTasks": _describe_replication_tasks,
     "ModifyReplicationTask": _modify_replication_task,
     "DeleteReplicationTask": _delete_replication_task,
+    "StartReplicationTask": _start_replication_task,
+    "StopReplicationTask": _stop_replication_task,
+    "DescribeTableStatistics": _describe_table_statistics,
+    "TestConnection": _test_connection,
+    "DescribeConnections": _describe_connections,
     "ListTagsForResource": _list_tags_for_resource,
     "AddTagsToResource": _add_tags_to_resource,
     "RemoveTagsFromResource": _remove_tags_from_resource,
